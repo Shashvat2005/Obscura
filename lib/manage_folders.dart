@@ -1,94 +1,23 @@
-import 'dart:io';
-import 'package:bcrypt/bcrypt.dart';
 import 'package:flutter/material.dart';
-import 'package:obscura/Components/FolderRecord.dart';
-import 'package:obscura/Components/PasswordField.dart';
-import 'package:obscura/Components/folderTile.dart';
-import 'package:obscura/Database/dbHelper.dart';
-import 'package:obscura/Encryption/CryptoUtils.dart';
-import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
+
+import 'Components/folder_record.dart';
+import 'Components/folder_tile.dart';
+import 'Components/folder_dialogs.dart';
+import 'services/folders.dart';
 
 class ManageFoldersPage extends StatefulWidget {
-  //final Future<void> Function()? delete;
-
-  const ManageFoldersPage({
-    super.key,
-    //required this.delete,
-  });
+  const ManageFoldersPage({super.key, required this.folders});
+  final Folders folders;
 
   @override
   State<ManageFoldersPage> createState() => _ManageFoldersPageState();
 }
 
 class _ManageFoldersPageState extends State<ManageFoldersPage> {
-  final DatabaseHelper _db = DatabaseHelper();
   List<FolderRecord> _folders = [];
   bool _loading = true;
-
-  // Ask user for current password and verify before allowing edits.
-  Future<bool> _requireCurrentPassword(FolderRecord rec) async {
-    print('requireCurrentPassword called');
-    // If no password set, no need to ask
-    if (rec.passwordHash.isEmpty) return true;
-
-    final ctrl = TextEditingController();
-    final formKey = GlobalKey<FormState>();
-
-    final entered = await showDialog<String?>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Enter current password'),
-        content: Form(
-          key: formKey,
-          child: PasswordField(
-            controller: ctrl,
-            label: 'Current password',
-            allowEmpty: false,
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.of(ctx).pop(null),
-              child: const Text('Cancel')),
-          TextButton(
-            onPressed: () {
-              if (!formKey.currentState!.validate()) return;
-              Navigator.of(ctx).pop(ctrl.text);
-            },
-            child: const Text('Unlock'),
-          ),
-        ],
-      ),
-    );
-
-    if (entered == null) return false; // user cancelled
-
-    try {
-      bool ok = false;
-      try{
-        ok = BCrypt.checkpw(entered, rec.passwordHash);
-      } catch (_) {
-        ok = false;
-      }
-      print(ok);
-      if (!ok) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Incorrect password')));
-        }
-        return false;
-      }
-      return true;
-    } catch (e) {
-      // If verification couldn't run, deny by default and inform user
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('Password check failed, try again later')));
-      }
-      print(e);
-      return false;
-    }
-  }
+  bool _busy = false;
+  bool _loadFailed = false;
 
   @override
   void initState() {
@@ -97,131 +26,74 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
   }
 
   Future<void> _refresh() async {
-    setState(() {
-      _loading = true;
-    });
-    final rows = await _db.getAllRecords();
-    final list = <FolderRecord>[];
-    for (final r in rows) {
-      list.add(FolderRecord(
-        folderPath: r['folderPath'] as String? ?? '',
-        bookmark: r['bookmark'] as String? ?? '',
-        key: r['key'] as String? ?? '',
-        passwordHash: r['password'] as String? ?? '',
-        encType: (r['encType'] is int) ? r['encType'] as int : 1,
-      ));
-    }
-    setState(() {
-      _folders = list;
-      _loading = false;
-    });
-  }
-
-  Future<String> _resolveDisplayPath(FolderRecord rec) async {
-    if (Platform.isMacOS && rec.bookmark.isNotEmpty) {
-      try {
-        final resolved = await SecureBookmarks().resolveBookmark(rec.bookmark);
-        return resolved.path;
-      } catch (_) {
-        return rec.folderPath;
+    if (!mounted) return;
+    setState(() => _loading = true);
+    try {
+      final list = await widget.folders.database.folders();
+      if (mounted) {
+        setState(() {
+          _folders = list;
+          _loadFailed = false;
+        });
       }
+    } catch (_) {
+      if (mounted) setState(() => _loadFailed = true);
+    } finally {
+      if (mounted) setState(() => _loading = false);
     }
-    return rec.folderPath;
   }
 
-  Future<void> _editFolder(FolderRecord rec) async {
-    // require current password before opening edit dialog
-    final allowed = await _requireCurrentPassword(rec);
-    if (!allowed) return;
+  Future<String> _resolveDisplayPath(FolderRecord folder) async {
+    try {
+      return await widget.folders.resolve(folder);
+    } catch (_) {
+      return folder.folderPath;
+    }
+  }
 
-    final pwdCtrl = TextEditingController();
-    final showCurrentHash = rec.passwordHash.isNotEmpty;
-    final formKey = GlobalKey<FormState>();
-
-    final res = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: showCurrentHash ? Text('Edit Password') : Text('Set Password'),
-        content: Form(
-          key: formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              FutureBuilder<String>(
-                future: _resolveDisplayPath(rec),
-                builder: (context, snap) {
-                  final p = snap.data ?? rec.folderPath;
-                  return Text(p,
-                      style: const TextStyle(fontSize: 12),
-                      overflow: TextOverflow.ellipsis);
-                },
-              ),
-              const SizedBox(height: 12),
-              PasswordField(
-                controller: pwdCtrl,
-                label: 'Password (leave blank to remove)',
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Cancel')),
-          TextButton(
-            onPressed: () async {
-              if (!formKey.currentState!.validate()) return;
-              final newPwd = pwdCtrl.text;
-              final storedPwd =
-                  newPwd.isEmpty ? '' : hashPasswordToStore(newPwd);
-              // Save by reusing saveFolder as upsert (delete+insert fallback if needed)
-              await _db.deleteRecordByFilePath(rec.folderPath);
-              await _db.saveFolder(
-                rec.bookmark,
-                folderPath: rec.folderPath,
-                key: rec.key, // keep existing key unchanged
-                password: storedPwd,
-                encType: rec.encType,
-              );
-              Navigator.of(ctx).pop(true);
-            },
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-
-    if (res == true) {
+  Future<void> _run(Future<bool> Function() action, String message) async {
+    if (_busy) return;
+    _busy = true;
+    try {
+      if (!await action() || !mounted) return;
       await _refresh();
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Folder updated')));
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(message)));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('The folder could not be updated.')),
+        );
+      }
+    } finally {
+      _busy = false;
     }
   }
 
-  Future<void> _confirmDelete(FolderRecord rec) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Delete folder'),
-        content: Text(
-            'Delete folder "${rec.folderPath.split(Platform.pathSeparator).last}" from imported list? This will not delete files on disk.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Cancel')),
-          TextButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Delete', style: TextStyle(color: Colors.red))),
-        ],
-      ),
+  Future<void> _editFolder(FolderRecord folder) => _run(() async {
+    final access = await FolderDialogs.authorize(
+      context,
+      widget.folders,
+      folder.id,
     );
-    if (ok == true) {
-      await _db.deleteRecordByFilePath(rec.folderPath);
-      await _refresh();
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Folder removed')));
-    }
-  }
+    if (access == null || !mounted) return false;
+    final password = await FolderDialogs.password(
+      context,
+      'Change password (leave blank to remove)',
+      confirm: true,
+    );
+    if (password == null || !mounted) return false;
+    await widget.folders.changePassword(access, password);
+    return true;
+  }, 'Folder password updated.');
+
+  Future<void> _confirmDelete(FolderRecord folder) => _run(
+    () => FolderDialogs.remove(context, widget.folders, folder),
+    'Folder removed from the gallery.',
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -242,12 +114,14 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
             icon: const Icon(Icons.refresh),
             onPressed: _refresh,
             tooltip: 'Refresh',
-          )
+          ),
         ],
       ),
       body: Padding(
         padding: const EdgeInsets.all(12),
-        child: _folders.isEmpty
+        child: _loadFailed
+            ? const Center(child: Text('Could not load saved folders.'))
+            : _folders.isEmpty
             ? const Center(child: Text('No imported folders'))
             : GridView.builder(
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(

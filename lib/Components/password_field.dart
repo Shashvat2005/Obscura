@@ -39,7 +39,8 @@ class _PasswordFieldState extends State<PasswordField> {
       controller: widget.controller,
       obscureText: _obscure,
       onChanged: widget.onChanged,
-      validator: widget.validator ??
+      validator:
+          widget.validator ??
           (value) {
             if (!widget.allowEmpty && (value == null || value.isEmpty)) {
               return 'Password required';

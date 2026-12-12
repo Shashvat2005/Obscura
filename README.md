@@ -1,96 +1,27 @@
-# 🛡️ Obscura – Secure Encrypted Gallery
+# Obscura
 
-Obscura is a cross-platform desktop application (macOS & Windows) built with **Flutter** that allows you to securely store, encrypt, and manage your image folders.  
-It combines powerful encryption with a simple and intuitive gallery UI — giving you complete control and privacy over your media.
+Obscura is a Flutter gallery for local image folders on macOS and Windows. You can browse original and encrypted media, view protected images in memory, and work with multiple folders.
 
----
+## Run the app
 
-## ✨ Features
+Use Flutter 3.44 with Dart 3.12 or newer. macOS builds require macOS 12 or newer, Xcode and CocoaPods. Windows builds require the Flutter desktop toolchain and Visual Studio with Desktop development with C++.
 
-### 🔐 Security & Privacy
-- **Keyed pixel-permutation transform** — the folder key is hashed with SHA-256, and the first 4 bytes seed a Fisher-Yates shuffle of the image's pixel array.
-- A **reserved marker pixel at (0,0)** tags an image as transformed, so the app can classify a folder without a database lookup and won't double-encrypt.
-- Images are converted to **PNG** before transformation, because the permutation is byte-exact and any lossy re-encode would destroy it.
-- Folder passwords are **bcrypt hashed** with a per-password salt (never saved in plain text).
-- Viewing decrypts **only in memory** (RAM) — plaintext is never written back to disk.
-
-### 📂 Folder Management
-- Import and manage **multiple folders** simultaneously.
-- Each folder can have its own encryption type, key, and password.
-- Full **macOS secure bookmark** support for persistent folder access.
-
-### 🖼️ Secure Gallery Mode
-- Browse and preview encrypted images securely within the app.
-- Supported image formats: `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`, `.heic`.
-- Fast and efficient in-memory decryption.
-
-### ⚙️ Settings & Customization
-- Built-in settings page to manage global preferences.
-- Easily edit folder properties or remove them without affecting original files.
-- Configure default encryption methods and security options.
-
-### 💻 Cross-Platform Support
-- Works seamlessly on **macOS (`.dmg`)** and **Windows (`.exe`)**.
-- Designed to be distributed as a standalone desktop app.
-
-
----
-
-## 🔎 Security model and known limitations
-
-I want to be upfront about what Obscura actually protects against, because the transform it uses is not what most people mean by "encryption".
-
-- **This is a transposition transform, not encryption.** Pixels are reordered, not substituted. The output image's colour histogram is identical to the input's, so it leaks statistical information about the original.
-- **The seed is truncated to 32 bits.** However strong the folder key is, the effective key space is capped at roughly 2^32.
-- **The folder key is stored in plaintext** in the local SQLite database. The bcrypt password gates the UI, not the data — an attacker with filesystem access can read the key and reverse the transform.
-- **The marker pixel overwrites the original pixel at (0,0)**, so that single pixel is not recoverable.
-- **Threat model:** this protects against casual browsing of a shared machine. It does not protect against an attacker with disk access or cryptanalytic intent.
-
-### 🧭 Planned rebuild
-
-- Derive an **AES-256** key from the password using **Argon2id** with a per-folder random salt.
-- Encrypt file bytes with **AES-GCM** for authenticated encryption.
-- Persist only the salt and the nonce — never the key.
-- Re-derive the key in memory each session.
-
----
-
-## 🛠 Tech Stack
-
-- [Flutter](https://flutter.dev/) – Cross-platform UI framework  
-- [Sqflite](https://pub.dev/packages/sqflite) – Local SQLite database  
-- [macos_secure_bookmarks](https://pub.dev/packages/macos_secure_bookmarks) – Secure persistent folder access (macOS)  
-- [bcrypt](https://pub.dev/packages/bcrypt) – Password hashing  
-- [Crypto](https://pub.dev/packages/crypto) – Encryption utilities
-
----
-
-## 🚀 Getting Started
-
-### 📦 Prerequisites
-
-- [Flutter SDK](https://flutter.dev/docs/get-started/install) (>=3.x)
-- Dart (comes with Flutter)
-- macOS or Windows development environment
-
----
-
-### 🔧 Installation
-
-Clone the repository:
-
-```bash
-git clone https://github.com/YOUR_USERNAME/obscura.git
-cd obscura
+```sh
 flutter pub get
-```
-
-Run in development:
--  macOS
-```bash 
 flutter run -d macos
 ```
-- Windows
-```bash 
-flutter run -d windows
-```
+
+Use `flutter run -d windows` on Windows.
+
+## Work with media
+
+- **Import a folder.** Choose a folder, set and confirm a password or leave the fields blank. Use **Create PNG copies** in the toolbar for a folder already in the gallery. On macOS this includes HEIC and HEIF stills. Copies appear beside the originals as files such as `photo.heic.copy.png`.
+- **Encrypt or decrypt.** Select items in the matching tab. New encryption protects original file bytes with authenticated encryption. Decryption of the new format restores those bytes. Legacy decryption exports a PNG copy.
+- **Preview.** Click a gallery image or use **Show**. The encrypted tab asks for the folder password when configured and renders the preview in memory. To use Finder Preview, explicitly decrypt the image first.
+- **Remove a folder.** Obscura hides the folder and retains its recovery record. Re-import it to restore the same identity and key.
+- **Migrate older media.** Select legacy images from the encrypted tab and choose **Migrate legacy**. Review the copies before changing your backups.
+- **Lock the gallery.** Use **Settings → Folder & Gallery → Application lock** to enroll a passcode and choose inactivity and background preferences.
+
+New encrypted files have a 64 MiB plaintext size limit. Original image previews and conversion depend on codec support. Legacy image recovery depends on the original folder record and the parts of the image preserved by the old format.
+
+Read the [security model](docs/SECURITY.md), [legacy migration guide](docs/MIGRATION.md) and [recovery guide](docs/RECOVERY.md) before moving a vault or cleaning up old files. The [architecture](docs/ARCHITECTURE.md), [file format](docs/ENCRYPTION_FORMAT.md) and [test commands](docs/TESTING.md) describe the implementation.

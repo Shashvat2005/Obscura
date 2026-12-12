@@ -46,3 +46,5 @@ app.*.map.json
 
 # Trial files
 /lib/Encryption/testing
+# Flutter test coverage
+/coverage/

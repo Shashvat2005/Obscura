@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:obscura/manage_folders.dart';
 import 'package:obscura/myapp.dart';
+import 'services/folders.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 enum EncryptionType { aes128, aes192, aes256 }
@@ -8,7 +9,10 @@ enum EncryptionType { aes128, aes192, aes256 }
 enum ThumbnailSize { small, medium, large }
 
 class Settings extends StatefulWidget {
-  const Settings({super.key});
+  const Settings({super.key, required this.folders, this.openLockSettings});
+
+  final Folders folders;
+  final VoidCallback? openLockSettings;
 
   @override
   State<Settings> createState() => _SettingsState();
@@ -23,10 +27,7 @@ class _SettingsState extends State<Settings> {
   int _selectedSectionIndex = 0;
 
   // Section titles
-  final List<String> _sectionTitles = [
-    'Folder & Gallery',
-    'Appearance',
-  ];
+  final List<String> _sectionTitles = ['Folder & Gallery', 'Appearance'];
 
   @override
   void initState() {
@@ -37,15 +38,11 @@ class _SettingsState extends State<Settings> {
   // load stored preferences (turn off loading when done)
   Future<void> _loadPrefs() async {
     final sp = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() {
       _darkMode = sp.getBool(_kDarkMode) ?? false;
       _loading = false;
     });
-  }
-
-  Future<void> _saveBool(String key, bool value) async {
-    final sp = await SharedPreferences.getInstance();
-    await sp.setBool(key, value);
   }
 
   Widget _buildFolderGallerySection() {
@@ -62,8 +59,17 @@ class _SettingsState extends State<Settings> {
           title: const Text('Manage Imported Folders'),
           leading: const Icon(Icons.folder_open),
           onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const ManageFoldersPage())),
+            MaterialPageRoute(
+              builder: (_) => ManageFoldersPage(folders: widget.folders),
+            ),
+          ),
         ),
+        if (widget.openLockSettings != null)
+          ListTile(
+            leading: const Icon(Icons.lock_outline),
+            title: const Text('Application lock'),
+            onTap: widget.openLockSettings,
+          ),
       ],
     );
   }
@@ -83,7 +89,6 @@ class _SettingsState extends State<Settings> {
           value: _darkMode,
           onChanged: (v) async {
             setState(() => _darkMode = v);
-            await _saveBool(_kDarkMode, v);
             await setDarkModeEnabled(v);
           },
           secondary: const Icon(Icons.dark_mode),
@@ -99,10 +104,7 @@ class _SettingsState extends State<Settings> {
       decoration: BoxDecoration(
         color: Theme.of(context).colorScheme.surface,
         border: Border(
-          right: BorderSide(
-            color: Colors.grey.shade300,
-            width: 1,
-          ),
+          right: BorderSide(color: Colors.grey.shade300, width: 1),
         ),
       ),
       child: ListView(
@@ -117,32 +119,36 @@ class _SettingsState extends State<Settings> {
           ),
           const SizedBox(height: 20),
           ...List.generate(_sectionTitles.length, (index) {
-            return ListTile(
-              title: Text(
-                _sectionTitles[index],
-                style: TextStyle(
-                  fontWeight: _selectedSectionIndex == index
-                      ? FontWeight.bold
-                      : FontWeight.normal,
+            return Material(
+              color: Colors.transparent,
+              child: ListTile(
+                title: Text(
+                  _sectionTitles[index],
+                  style: TextStyle(
+                    fontWeight: _selectedSectionIndex == index
+                        ? FontWeight.bold
+                        : FontWeight.normal,
+                    color: _selectedSectionIndex == index
+                        ? Theme.of(context).colorScheme.primary
+                        : Colors.grey[700],
+                  ),
+                ),
+                leading: Icon(
+                  _getSectionIcon(index),
                   color: _selectedSectionIndex == index
                       ? Theme.of(context).colorScheme.primary
-                      : Colors.grey[700],
+                      : Colors.grey[600],
                 ),
+                selected: _selectedSectionIndex == index,
+                selectedTileColor: Theme.of(
+                  context,
+                ).colorScheme.primary.withValues(alpha: 0.1),
+                onTap: () {
+                  setState(() {
+                    _selectedSectionIndex = index;
+                  });
+                },
               ),
-              leading: Icon(
-                _getSectionIcon(index),
-                color: _selectedSectionIndex == index
-                    ? Theme.of(context).colorScheme.primary
-                    : Colors.grey[600],
-              ),
-              selected: _selectedSectionIndex == index,
-              selectedTileColor:
-                  Theme.of(context).colorScheme.primary.withOpacity(0.1),
-              onTap: () {
-                setState(() {
-                  _selectedSectionIndex = index;
-                });
-              },
             );
           }),
         ],
@@ -201,9 +207,7 @@ class _SettingsState extends State<Settings> {
       body: Row(
         children: [
           _buildLeftNavigation(),
-          Expanded(
-            child: _buildRightContent(),
-          ),
+          Expanded(child: _buildRightContent()),
         ],
       ),
     );

@@ -1,851 +1,480 @@
-import 'dart:async';
 import 'dart:io';
-import 'dart:isolate';
-import 'package:flutter/foundation.dart' show compute, Uint8List;
-import 'dart:math';
-import 'package:flutter/material.dart';
-import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
-import 'package:obscura/Components/PasswordField.dart';
-import 'package:obscura/Components/fullScreenImg.dart';
-import 'package:obscura/Database/dbHelper.dart';
-import 'package:obscura/Encryption/CryptoUtils.dart';
+
 import 'package:file_selector/file_selector.dart';
-import 'package:obscura/settings.dart';
+import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+
+import 'Components/folder_record.dart';
+import 'Components/folder_dialogs.dart';
+import 'Components/gallery_thumbnail.dart';
+import 'Components/full_screen_gallery.dart';
+import 'services/folders.dart';
+import 'services/bookmarks.dart';
+import 'services/diagnostics.dart';
+import 'services/media_files.dart';
+import 'settings.dart';
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({
+    super.key,
+    this.folders,
+    this.media = const MediaFiles(),
+    this.chooseDirectory,
+    this.openLockSettings,
+    this.sessionOpen,
+  });
+
+  final VoidCallback? openLockSettings;
+  final bool Function()? sessionOpen;
+  final Folders? folders;
+  final MediaFiles media;
+  final Future<String?> Function()? chooseDirectory;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
-// touch id and windows hello
-// think about video encryption
-
 class _HomePageState extends State<HomePage>
     with SingleTickerProviderStateMixin {
-
-  final db = DatabaseHelper();
-  final jpe = JumblePixels();
-
-  List<String> folderPaths = [];
-  List<String> bookmarkList = [];
-  List<String> keys = [];
+  late final Folders folders = widget.folders ?? Folders();
+  List<FolderRecord> records = [];
   List<File> originalImages = [];
   List<File> encryptedImages = [];
-  List<String> passwords = [];
-
-  String folderName = "";
-  String currentKey = "";
-  String currentBookmark = "";
-  String currentPath = "";
-
+  FolderRecord? _selectedFolder;
+  String get folderName =>
+      _selectedFolder == null ? '' : p.basename(_selectedFolder!.folderPath);
+  bool get isFolderSelected => _selectedFolder != null;
   bool checking = false;
-  bool isFolderSelected = false;
   bool isProcessing = false;
-  bool isDeleting = false;
+  bool _cancelBatch = false;
+  bool _batchRunning = false;
+  bool _converting = false;
   bool isSelecting = false;
-
-  int totalFiles = 0;
-  int processedFiles = 0;
-  int imgCount = 0;
-
-  ReceivePort? _scanRp;
-  Isolate? _scanIsolate;
-  StreamSubscription? _scanSubscription;
-  late TabController _tabController;
-
-  Set<File> selectedImages = <File>{};
+  int _scan = 0;
+  Future<void> _scanQueue = Future.value();
+  Future<void> _thumbnailQueue = Future.value();
+  int _tab = 0;
+  late final TabController _tabController;
+  final Set<File> selectedImages = {};
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
-    _tabController.addListener(() {
-      // Rebuild on tab change to update actions/labels
-      setState(() {});
-    });
+    _tabController = TabController(length: 2, vsync: this)
+      ..addListener(() {
+        if (_tabController.index == _tab) return;
+        _tab = _tabController.index;
+        clearSelection();
+      });
     loadFolder();
-    //db.deleteDb();
-    //db.deleteAllRecords();
   }
 
   @override
   void dispose() {
-    // clean up any running scanner isolate
-    try {
-      _scanSubscription?.cancel();
-    } catch (_) {}
-    try {
-      _scanRp?.close();
-    } catch (_) {}
-    try {
-      _scanIsolate?.kill(priority: Isolate.immediate);
-    } catch (_) {}
     _tabController.dispose();
     super.dispose();
   }
 
+  bool get _sessionOpen => mounted && (widget.sessionOpen?.call() ?? true);
+
+  void _message(String text) {
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    }
+  }
 
   void deselectFolder() {
+    if (isProcessing) return;
+    ++_scan;
     setState(() {
-      isFolderSelected = false;
-      currentPath = "";
-      currentBookmark = "";
-      currentKey = "";
-      folderName = "";
-      encryptedImages = [];
+      _selectedFolder = null;
       originalImages = [];
-      imgCount = 0;
+      encryptedImages = [];
       checking = false;
-      isSelecting = false;
       selectedImages.clear();
-      totalFiles = 0;
-      processedFiles = 0;
+      isSelecting = false;
     });
   }
 
   void toggleSelection(File image) {
+    if (isProcessing) return;
     setState(() {
-      if (selectedImages.contains(image)) {
-        selectedImages.remove(image);
-      } else {
-        selectedImages.add(image);
-      }
-
-      // Exit selection mode if no images are selected
-      if (selectedImages.isEmpty) {
-        isSelecting = false;
-      }
+      if (!selectedImages.add(image)) selectedImages.remove(image);
+      isSelecting = selectedImages.isNotEmpty;
     });
   }
 
   void selectAllImages() {
-    final images =
-        (_tabController.index == 0) ? originalImages : encryptedImages;
-    if (images.isEmpty) {
-      setState(() => isSelecting = false);
-      return;
-    }
-
-    final allSelected = images.every((f) => selectedImages.contains(f));
+    if (isProcessing) return;
+    final images = _tab == 0 ? originalImages : encryptedImages;
     setState(() {
-      if (allSelected) {
-        // Deselect the current tab's images
-        for (final f in images) {
-          selectedImages.remove(f);
-        }
+      if (images.every(selectedImages.contains)) {
+        selectedImages.clear();
       } else {
-        // Select all images in current tab
         selectedImages.addAll(images);
-        isSelecting = true;
       }
+      isSelecting = selectedImages.isNotEmpty;
     });
   }
 
-  void clearSelection() {
-    setState(() {
-      selectedImages.clear();
-      isSelecting = false;
-    });
-  }
-
-  void _onShowImage(File file) async {
-    final ok = await _verifyFolderPassword();
-    if (!ok) return;
-
-    final images = _tabController.index == 1 ? encryptedImages : originalImages;
-    final start = images.indexWhere((f) => f.path == file.path);
-    if (start < 0) return;
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => FullscreenImageGallery(
-        images: images,
-        startIndex: start,
-        encrypted: (_tabController.index == 1),
-        keyString: currentKey,
-        cacheSize: 10,
-      ),
-      fullscreenDialog: true,
-    ));
-  }
-
-  String getRandomString(int length) {
-    String chars =
-        'AaBbCcDdEeFfGgHhIiJjKkLlMmNnOoPpQqRrSsTtUuVvWwXxYyZz1234567890';
-    Random rnd = Random();
-    return String.fromCharCodes(Iterable.generate(
-        length, (_) => chars.codeUnitAt(rnd.nextInt(chars.length))));
-  }
+  void clearSelection() => setState(() {
+    selectedImages.clear();
+    isSelecting = false;
+  });
 
   Future<void> loadFolder() async {
-    print("loadFolder is called");
-    final folders = await db.getAllRecords();
-    folderPaths.clear();
-    bookmarkList.clear();
-    keys.clear();
-    passwords.clear();
-
-    for (final folder in folders) {
-      final folderPath = folder['folderPath'] as String;
-      final bookmark = folder['bookmark'] as String?;
-      final key = folder['key'] as String?;
-      final password = folder['password'] as String?;
-
-      String? finalPath = folderPath;
-
-      if (Platform.isMacOS && bookmark != null && bookmark.isNotEmpty) {
-        try {
-          final resolved = await SecureBookmarks().resolveBookmark(bookmark);
-
-          if (resolved is Uri) {
-            finalPath = resolved.path; // get actual usable path
-            //print("Resolved bookmark → $finalPath");
-          } else {
-            //print("Unexpected type from resolveBookmark: $resolved");
-          }
-        } catch (e) {
-          //print("Failed to resolve bookmark for $folderPath: $e");
-        }
+    try {
+      final list = await folders.database.folders();
+      if (!mounted) return;
+      setState(() => records = list);
+      if (_selectedFolder != null &&
+          list.every((r) => r.id != _selectedFolder!.id)) {
+        deselectFolder();
       }
-
-      // Always add something (either resolved path or fallback)
-      folderPaths.add(finalPath!);
-      bookmarkList.add(bookmark ?? "");
-      keys.add(key ?? "");
-      passwords.add(password ?? "");
-
-      //print("Folder added to list: $finalPath");
+    } catch (_) {
+      _message('Could not load saved folders.');
     }
-
-    setState(() {}); // ensure UI updates
   }
 
-  Future<void> pickFolder() async {
-    print("pickFolder is called");
-    bool convertToPng = false;
-    try {
-      final key = getRandomString(10);
-
-      final String? path = await getDirectoryPath();
-      if (path == null) return;
-
-      String bookmark = "";
-
-      if (Platform.isMacOS) {
-        bookmark = await SecureBookmarks().bookmark(Directory(path));
-      }
-
-      // Password functionalities + convert switch
-      final TextEditingController pwdController = TextEditingController();
-      final String? entered = await showDialog<String>(
-        context: context,
-        builder: (ctx) => StatefulBuilder(builder: (ctx2, setStateDialog) {
-          return AlertDialog(
-            title: Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                mainAxisAlignment: MainAxisAlignment.start,
-                children: [
-                  Icon(Icons.lock,
-                      color: Theme.of(context).colorScheme.primary),
-                  SizedBox(width: 8),
-                  Text('Set Folder Password:')
-                ]),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Convert to PNG on import'),
-                  value: convertToPng,
-                  onChanged: (v) {
-                    setStateDialog(() => convertToPng = v);
-                  },
-                ),
-                const SizedBox(height: 8),
-                PasswordField(
-                  controller: pwdController,
-                  hintText: 'Leave empty for no password',
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(""),
-                child: const Text('Skip'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(pwdController.text),
-                child: const Text('Save'),
-              ),
-            ],
-          );
-        }),
+  Future<void> pickFolder() => _busy(() async {
+    final chooseDirectory = widget.chooseDirectory;
+    if (chooseDirectory == null && Platform.isMacOS) {
+      final picked = await folders.bookmarks.pick();
+      if (picked == null || !_sessionOpen) return;
+      await folders.bookmarks.access(
+        picked.bookmark,
+        (path) => _importFolder(path, selectedBookmark: picked.bookmark),
       );
-      String password = entered ?? "";
-      password = await compute(hashPasswordWrapper, {'password': password});
+    } else {
+      final path = await (chooseDirectory ?? getDirectoryPath)();
+      if (path != null && _sessionOpen) await _importFolder(path);
+    }
+  });
 
-      // If user requested conversion, check whether conversion is actually needed.
-      if (convertToPng) {
-        final dir = Directory(path);
-        final exts = [
-          '.jpg',
-          '.jpeg',
-          '.png',
-          '.gif',
-          '.webp',
-          '.bmp',
-          '.heic'
-        ];
-        List<File> files;
-        try {
-          files = dir
-              .listSync(recursive: false)
-              .whereType<File>()
-              .where((f) => exts
-                  .any((e) => f.path.toLowerCase().endsWith(e.toLowerCase())))
-              .toList()
-            ..sort((a, b) => a.path.compareTo(b.path));
-        } catch (e) {
-          files = [];
-        }
-
-        // If there are no convertible files or all are already PNG, skip conversion UI.
-        final hasConvertible = files.isNotEmpty;
-        final allPng = hasConvertible &&
-            files.every((f) => f.path.toLowerCase().endsWith('.png'));
-        if (!hasConvertible || allPng) {
-          // nothing to convert — proceed with import
-          if (mounted) {
-            final msg = !hasConvertible
-                ? 'No convertible images found — importing folder.'
-                : 'All images are already PNG — importing folder.';
-            ScaffoldMessenger.of(context)
-                .showSnackBar(SnackBar(content: Text(msg)));
-          }
-        } else {
-          // run conversion isolate with progress (existing behavior)
-          // Prepare ReceivePort + control handles
-          final rp = ReceivePort();
-          Isolate? workerIsolate;
-          int totalFiles = 0;
-          int converted = 0;
-
-          // show progress dialog with StatefulBuilder so we can update UI inside it
-          late void Function(void Function()) setStateDialog;
-          showDialog(
-            context: context,
-            barrierDismissible: false,
-            builder: (_) => StatefulBuilder(builder: (ctx2, setSt) {
-              setStateDialog = setSt;
-              final double progress =
-                  (totalFiles > 0) ? (converted / max(1, totalFiles)) : 0.0;
-              return AlertDialog(
-                title: const Text('Converting images to PNG'),
-                content: SizedBox(
-                  width: 360,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      LinearProgressIndicator(
-                          value: totalFiles > 0 ? progress : null),
-                      const SizedBox(height: 12),
-                      Text('$converted / $totalFiles converted'),
-                    ],
-                  ),
-                ),
-              );
-            }),
-          );
-
-          // listen for messages from isolate
-          StreamSubscription<dynamic>? sub;
-          sub = rp.listen((dynamic message) async {
-            if (message is Map) {
-              final type = message['type'] as String?;
-              if (type == 'total') {
-                totalFiles = message['total'] as int? ?? 0;
-                if (mounted) setStateDialog(() {});
-              } else if (type == 'progress') {
-                converted = message['processed'] as int? ?? converted;
-                if (mounted) setStateDialog(() {});
-              } else if (type == 'error') {
-                if (mounted) {
-                  final p = message['path'] ?? '';
-                  final err = message['error'] ?? 'error';
-                  ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('Error converting $p: $err')));
-                }
-              } else if (type == 'done') {
-                final stats = message['stats'] as Map? ?? {};
-                converted = stats['converted'] as int? ?? converted;
-                // close dialog and cleanup
-                try {
-                  await sub?.cancel();
-                } catch (_) {}
-                try {
-                  rp.close();
-                } catch (_) {}
-                if (workerIsolate != null) {
-                  try {
-                    workerIsolate.kill(priority: Isolate.immediate);
-                  } catch (_) {}
-                }
-                if (mounted) {
-                  Navigator.of(context).pop(); // close progress dialog
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Converted $converted image(s)')),
-                  );
-                }
-              }
-            }
-          });
-
-          // spawn worker isolate
-          try {
-            workerIsolate = await Isolate.spawn(
-              convertFolderImagesToPngIsolate,
-              {
-                'sendPort': rp.sendPort,
-                'path': path,
-                'overwrite': true,
-                'exts': exts
-              },
-            );
-          } catch (e) {
-            // spawn failed: close dialog and show error
-            try {
-              await sub.cancel();
-            } catch (_) {}
-            try {
-              rp.close();
-            } catch (_) {}
-            if (mounted) {
-              Navigator.of(context).pop();
-              ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('Conversion failed to start: $e')));
-            }
-          }
-        }
+  Future<void> _importFolder(String path, {String? selectedBookmark}) async {
+    var folder = await folders.findImport(path);
+    if (!mounted || !_sessionOpen) return;
+    final alreadyImported = folder != null;
+    var convert = false;
+    if (folder == null) {
+      final password = await FolderDialogs.password(
+        context,
+        'Set folder password (optional)',
+        confirm: true,
+      );
+      if (password == null || !mounted || !_sessionOpen) return;
+      convert = await _confirmPngCopies();
+      if (!_sessionOpen) return;
+      folder = await folders.import(
+        path,
+        password,
+        selectedBookmark: selectedBookmark,
+      );
+    }
+    if (!mounted || !_sessionOpen) return;
+    if (folder.hidden) {
+      final access = await FolderDialogs.authorize(
+        context,
+        folders,
+        folder.id,
+        allowHidden: true,
+      );
+      if (access == null || !_sessionOpen) return;
+      folder = await folders.refreshImport(
+        access.record,
+        path,
+        restoreAccess: access,
+        selectedBookmark: selectedBookmark,
+      );
+    } else if (alreadyImported) {
+      folder = await folders.refreshImport(
+        folder,
+        path,
+        selectedBookmark: selectedBookmark,
+      );
+    }
+    try {
+      if (convert && _sessionOpen) await _createPngCopies(folder);
+    } finally {
+      if (_sessionOpen) {
+        await loadFolder();
+        await loadImagesFromFolder(folder);
       }
+    }
+  }
 
-      if (!folderPaths.contains(path)) {
-        setState(() {
-          folderPaths.add(path);
-          bookmarkList.add(bookmark);
-          keys.add(key);
-          passwords.add(password);
-        });
+  Future<bool> _confirmPngCopies() => FolderDialogs.confirm(
+    context,
+    'PNG copies',
+    'Create PNG copies of supported still images in this folder? Originals are kept.',
+    'Create copies',
+    cancelLabel: 'Skip copies',
+  );
 
-        await db.saveFolder(
-          bookmark,
-          folderPath: path,
-          key: key,
-          password: password,
-          encType: 1,
-        );
+  Future<void> _convertSelectedFolder() => _busy(() async {
+    final folder = _selectedFolder;
+    if (folder == null || !await _confirmPngCopies() || !_sessionOpen) return;
+    await _createPngCopies(folder);
+    await loadImagesFromFolder(folder);
+  });
 
-        print("Folder added: $path, bookmark=$bookmark");
-      }
-
-      await loadImagesFromFolder(path, bookmark, key);
-    } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Error selecting folder: $e'),
-          backgroundColor: Colors.redAccent,
+  Future<void> _createPngCopies(FolderRecord folder) async {
+    setState(() => _converting = true);
+    try {
+      final result = await folders.withDirectory(
+        folder,
+        (root) => widget.media.convertCopies(
+          root,
+          legacy: folder.legacyKey.isNotEmpty,
+          cancelled: () => !_sessionOpen,
         ),
       );
+      final outcome = <String>[
+        '${result.created} PNG copies created',
+        if (result.existing > 0) '${result.existing} already exist',
+        if (result.skipped > 0)
+          '${result.skipped} skipped (encrypted, unsupported or unreadable)',
+        if (result.failed > 0) '${result.failed} failed',
+      ].join(' · ');
+      _message('$outcome. Originals kept.');
+    } finally {
+      if (mounted) setState(() => _converting = false);
     }
   }
 
-  Future<void> deleteFolder(String path, String key) async {
-    print("deleteFolder is called");
-    setState(() {
-      isDeleting = true;
-    });
-    await db.deleteRecordByFilePath(path);
-    // decrypt images if encrypted
-    if (keys.contains(key)) {
-      for (int i = 0; i < encryptedImages.length; i++) {
-        final filePath = encryptedImages[i].path;
-        await compute(
-            unjumbleWrapper, {'in': filePath, 'out': filePath, 'key': key});
-        try {
-          await FileImage(File(filePath)).evict();
-        } catch (_) {}
-      }
+  Future<void> deleteFolder(FolderRecord folder) => _busy(() async {
+    if (!await FolderDialogs.remove(context, folders, folder) || !mounted) {
+      return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content:
-            Text('Removed Folder: ${path.split(Platform.pathSeparator).last}'),
-        backgroundColor: Colors.redAccent,
-      ),
-    );
-    // If a scan for this folder is running, cancel it
-    try {
-      await _scanSubscription?.cancel();
-    } catch (_) {}
-    _scanSubscription = null;
-    try {
-      _scanRp?.close();
-    } catch (_) {}
-    _scanRp = null;
-    try {
-      _scanIsolate?.kill(priority: Isolate.immediate);
-    } catch (_) {}
-    _scanIsolate = null;
-    setState(() {
-      isDeleting = false;
-      // remove the entry at the same index from all parallel lists
-      final idx = folderPaths.indexOf(path);
-      if (idx >= 0) {
-        folderPaths.removeAt(idx);
-        if (bookmarkList.length > idx) bookmarkList.removeAt(idx);
-        if (keys.length > idx) keys.removeAt(idx);
-        if (passwords.length > idx) passwords.removeAt(idx);
-      } else {
-        // fallback: remove by value if not found by index
-        folderPaths.remove(path);
-      }
-      // if we deleted the currently loaded folder, clear view state
-      if (currentPath == path) {
-        currentPath = "";
-        currentBookmark = "";
-        currentKey = "";
-        folderName = "";
-        encryptedImages = [];
+    await loadFolder();
+    if (!mounted) return;
+    if (_selectedFolder?.id == folder.id) {
+      ++_scan;
+      setState(() {
+        _selectedFolder = null;
         originalImages = [];
-        imgCount = 0;
+        encryptedImages = [];
         checking = false;
-      }
-    });
-  }
+        selectedImages.clear();
+        isSelecting = false;
+      });
+    }
+    _message('Folder removed from the gallery.');
+  });
 
-  Future<void> loadImagesFromFolder(
-      String path, String bookmark, String key) async {
-    print("loadImagesFromFolder is called");
-
-    // mark a folder as selected
+  Future<void> loadImagesFromFolder(FolderRecord folder) async {
+    if (!mounted) return;
+    final token = ++_scan;
     setState(() {
-      isFolderSelected = true;
-    });
-
-    // Cancel any previous running scan to avoid its "done" overwriting this load
-    try {
-      await _scanSubscription?.cancel();
-    } catch (_) {}
-    _scanSubscription = null;
-    try {
-      _scanRp?.close();
-    } catch (_) {}
-    _scanRp = null;
-    try {
-      _scanIsolate?.kill(priority: Isolate.immediate);
-    } catch (_) {}
-    _scanIsolate = null;
-
-    setState(() {
-      currentKey = key;
-      currentBookmark = bookmark;
-      currentPath = path;
-      folderName = path.split(Platform.pathSeparator).last; // show immediately
+      _selectedFolder = folder;
       checking = true;
       originalImages = [];
       encryptedImages = [];
-      isSelecting = false;
       selectedImages.clear();
-      totalFiles = 0;
-      processedFiles = 0;
+      isSelecting = false;
     });
-
     try {
-      String finalPath = path;
-      if (Platform.isMacOS && bookmark.isNotEmpty) {
-        try {
-          final resolved = await SecureBookmarks().resolveBookmark(bookmark);
-          finalPath = resolved.path;
-          await SecureBookmarks()
-              .startAccessingSecurityScopedResource(resolved);
-        } catch (e) {
-          finalPath = path;
-        }
-      }
-
-      final dir = Directory(finalPath);
-      if (!await dir.exists()) {
+      final job = _scanQueue.then((_) async {
+        if (!mounted || token != _scan) return;
+        final latest = await folders.database.folder(folder.id);
+        if (latest == null || latest.hidden) return;
+        final scan = await folders.withDirectory(
+          latest,
+          (root) =>
+              widget.media.scan(root, legacy: latest.legacyKey.isNotEmpty),
+        );
+        if (!mounted || token != _scan) return;
         setState(() {
-          originalImages = [];
-          encryptedImages = [];
-          imgCount = 0;
-          checking = false;
+          _selectedFolder = latest;
+          originalImages = scan.originals;
+          encryptedImages = scan.encrypted;
         });
+      });
+      _scanQueue = job.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+      await job;
+    } catch (_) {
+      if (token == _scan) {
+        _message(
+          'Could not read the selected folder. Re-select it using Add folder to renew access.',
+        );
+      }
+    } finally {
+      if (mounted && token == _scan) setState(() => checking = false);
+    }
+  }
+
+  Future<void> _busy(Future<void> Function() run) async {
+    if (isProcessing) return;
+    setState(() => isProcessing = true);
+    try {
+      await run();
+    } on FolderKeyUnavailable {
+      _message(
+        'The saved folder key is unavailable. Check the device credential store or restore its matching backup.',
+      );
+    } on FolderBookmarkException {
+      _message(
+        'macOS folder access is unavailable. Re-select it using Add folder.',
+      );
+    } catch (_) {
+      recordDiagnostic(DiagnosticEvent.folderOperationFailed);
+      _message('The operation could not be completed.');
+    } finally {
+      if (mounted) setState(() => isProcessing = false);
+    }
+  }
+
+  Future<void> _onShowImage(File file) => _openGallery(file);
+
+  Future<void> showTempDecrypted(File file) =>
+      _openGallery(file, encryptedOnly: true);
+
+  Future<void> _openGallery(
+    File file, {
+    bool encryptedOnly = false,
+  }) => _busy(() async {
+    final target = _selectedFolder;
+    if (target == null) return;
+    final token = _scan;
+    final encrypted = encryptedOnly || encryptedImages.contains(file);
+    final images = List<File>.of(encrypted ? encryptedImages : originalImages);
+    final index = images.indexOf(file);
+    if (index < 0) return;
+    final access = encrypted
+        ? await FolderDialogs.authorize(context, folders, target.id)
+        : null;
+    if ((encrypted && access == null) ||
+        !mounted ||
+        !_sessionOpen ||
+        token != _scan) {
+      return;
+    }
+    final media = widget.media;
+    final folderService = folders;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        fullscreenDialog: true,
+        builder: (_) => FullscreenImageGallery(
+          images: images,
+          startIndex: index,
+          load: (file) async {
+            final latest = await folderService.database.folder(target.id);
+            if (latest == null ||
+                latest.hidden ||
+                (access != null && latest.revision != access.record.revision)) {
+              throw StateError('Folder access changed.');
+            }
+            return folderService.withDirectory(
+              latest,
+              (root) => media.imageForDisplay(
+                root,
+                file,
+                encrypted: encrypted,
+                key: access?.key,
+                legacyKey: latest.legacyKey,
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  });
+
+  Future<void> _transform({
+    required bool encrypt,
+    bool migrate = false,
+  }) => _busy(() async {
+    final target = _selectedFolder;
+    if (target == null || selectedImages.isEmpty || checking) return;
+    final token = _scan;
+    final visible = encrypt && !migrate ? originalImages : encryptedImages;
+    final files = selectedImages.where(visible.contains).toList();
+    if (files.isEmpty) return;
+    var access = await FolderDialogs.authorize(context, folders, target.id);
+    if (access == null || !mounted || !_sessionOpen || token != _scan) return;
+    if (migrate) {
+      if (!await FolderDialogs.confirm(
+            context,
+            'Migrate legacy images?',
+            'Create verified encrypted copies of selected legacy images. Legacy originals and their recovery key are kept. Confirm that these images were scrambled by Obscura.',
+            'Migrate',
+          ) ||
+          !mounted) {
         return;
       }
-
-      final exts = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic'];
-
-      // quick file list shown immediately (optional)
-      final filesQuick = dir
-          .listSync()
-          .whereType<File>()
-          .where((f) => exts.any((e) => f.path.toLowerCase().endsWith(e)))
-          .toList()
-        ..sort((a, b) => a.path.compareTo(b.path));
-
-      setState(() {
-        originalImages = filesQuick;
-        encryptedImages = [];
-        imgCount = originalImages.length;
-      });
-      _scanRp = ReceivePort();
-      _scanIsolate = await Isolate.spawn(
-        scanFolderIsolate,
-        {'sendPort': _scanRp!.sendPort, 'path': finalPath, 'exts': exts},
+    } else if (!encrypt) {
+      if (!await FolderDialogs.confirm(
+            context,
+            'Decrypt to disk?',
+            'The selected images will be saved as readable files. Legacy images are exported as PNG copies because their recovery key cannot be verified.',
+            'Decrypt',
+          ) ||
+          !mounted) {
+        return;
+      }
+    }
+    if ((encrypt || migrate) && access.key == null) {
+      access = await folders.enableVault(
+        access,
+        () => mounted
+            ? FolderDialogs.password(
+                context,
+                'Confirm password for the new vault',
+                allowEmpty: false,
+              )
+            : Future.value(null),
       );
-
-      _scanSubscription = _scanRp!.listen((dynamic message) async {
-        if (message is Map) {
-          final type = message['type'];
-          if (type == 'total') {
-            setState(() => totalFiles = message['total'] as int);
-          } else if (type == 'progress') {
-            setState(() => processedFiles = message['processed'] as int);
-          } else if (type == 'done') {
-            final enc = (message['encrypted'] as List)
-                .map((p) => File(p as String))
-                .toList();
-            final orig = (message['original'] as List)
-                .map((p) => File(p as String))
-                .toList();
-            setState(() {
-              encryptedImages = enc;
-              originalImages = orig;
-              imgCount = encryptedImages.length + originalImages.length;
-              folderName = finalPath.split(Platform.pathSeparator).last;
-              currentPath = finalPath;
-              isSelecting = false;
-              selectedImages.clear();
-              checking = false;
-              // ensure progress shows completion
-              processedFiles = totalFiles;
-            });
-            // cleanup this isolate's resources
-            try {
-              await _scanSubscription?.cancel();
-            } catch (_) {}
-            _scanSubscription = null;
-            try {
-              _scanRp?.close();
-            } catch (_) {}
-            _scanRp = null;
-            try {
-              _scanIsolate?.kill(priority: Isolate.immediate);
-            } catch (_) {}
-            _scanIsolate = null;
+      if (access == null || !mounted) return;
+    }
+    if (!_sessionOpen || token != _scan) return;
+    final authorized = access;
+    final media = widget.media;
+    var completed = 0;
+    var failed = 0;
+    _cancelBatch = false;
+    setState(() => _batchRunning = true);
+    try {
+      await folders.withDirectory(authorized.record, (root) async {
+        for (final file in files) {
+          bool cancelled() => !_sessionOpen || _cancelBatch || token != _scan;
+          if (cancelled()) break;
+          if ((await folders.database.folder(target.id))?.revision !=
+              authorized.record.revision) {
+            break;
+          }
+          try {
+            await media.transform(
+              root,
+              file,
+              authorized.key,
+              authorized.record.legacyKey,
+              encrypt: encrypt,
+              migrate: migrate,
+              cancelled: cancelled,
+            );
+            if (cancelled()) break;
+            completed++;
+            await FileImage(file).evict();
+          } catch (_) {
+            failed++;
           }
         }
       });
-    } catch (e) {
-      setState(() {
-        originalImages = [];
-        encryptedImages = [];
-        imgCount = 0;
-        checking = false;
-        totalFiles = 0;
-        processedFiles = 0;
-        isFolderSelected = true;
-      });
-      print("Error loading images: $e");
-    }
-  }
-
-  Future<void> encryptSelectedImages(
-      String path, String bookmark, String key) async {
-    final ok = await _verifyFolderPassword();
-    if (!ok) return;
-
-    setState(() {
-      isProcessing = true;
-    });
-    print("encryptSelectedImages is called");
-    if (selectedImages.isEmpty) return;
-
-    // Simulate encryption process
-    for (var image in selectedImages) {
-      if (!encryptedImages.contains(image)) {
-        // await jpe.jumbleImage(image.path, image.path, key);
-        // await FileImage(File(image.path)).evict();
-        await compute(
-            jumbleWrapper, {'in': image.path, 'out': image.path, 'key': key});
-        await FileImage(File(image.path)).evict();
-
-        print("Encrypted ${image.path.split(Platform.pathSeparator).last}");
-      }
-    }
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Encrypted ${selectedImages.length} image(s)'),
-        backgroundColor: Theme.of(context).colorScheme.secondary,
-        duration: const Duration(seconds: 2),
-      ),
-    );
-
-    // Clear selection after encryption
-    clearSelection();
-    await loadImagesFromFolder(path, bookmark, key);
-    setState(() {
-      isProcessing = false;
-    });
-  }
-
-  Future<void> decryptSelectedImages(
-      String path, String bookmark, String key) async {
-    final ok = await _verifyFolderPassword();
-    if (!ok) return;
-
-    setState(() {
-      isProcessing = true;
-    });
-    print("decryptSelectedImages is called");
-    if (selectedImages.isEmpty) return;
-
-    for (var image in selectedImages) {
-      if (!originalImages.contains(image)) {
-        // await jpe.unjumbleImage(image.path, image.path, key);
-        // await FileImage(File(image.path)).evict();
-
-        await compute(
-            unjumbleWrapper, {'in': image.path, 'out': image.path, 'key': key});
-        await FileImage(File(image.path)).evict();
-        print("Decrypted ${image.path.split(Platform.pathSeparator).last}");
-      }
-    }
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Decrypted ${selectedImages.length} image(s)'),
-        backgroundColor: Theme.of(context).colorScheme.secondary,
-        duration: const Duration(seconds: 2),
-      ),
-    );
-
-    clearSelection();
-    await loadImagesFromFolder(path, bookmark, key);
-    setState(() {
-      isProcessing = false;
-    });
-  }
-
-  Future<void> showTempDecrypted(File file) async {
-    final ok = await _verifyFolderPassword();
-    if (!ok) return;
-
-    setState(() => isProcessing = true);
-    try {
-      String keyToUse = currentKey;
-      if (currentKey.isEmpty && currentPath.isNotEmpty) {
-        // try to find key from folder list
-        final idx = folderPaths.indexOf(currentPath);
-        if (idx >= 0 && keys.length > idx) {
-          keyToUse = keys[idx];
-        }
-      }
-      if (keyToUse.isEmpty) {
-        throw Exception('No encryption key available for this folder');
-      }
-      print("key: $keyToUse");
-      // call compute wrapper that returns PNG bytes of the unjumbled image
-      final Uint8List bytes = await compute(
-          unjumbleToMemoryWrapper, {'in': file.path, 'key': keyToUse});
-
-      // Show a dialog with the image (keeps it in memory only)
-      await showDialog(
-        context: context,
-        builder: (ctx) => Dialog(
-          insetPadding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                child: Text(
-                  file.path.split(Platform.pathSeparator).last,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
-              Flexible(
-                child: InteractiveViewer(
-                  child: Image.memory(
-                    bytes,
-                    fit: BoxFit.contain,
-                    errorBuilder: (c, e, st) =>
-                        const SizedBox(child: Text('Cannot render image')),
-                  ),
-                ),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('Close'),
-              ),
-            ],
-          ),
-        ),
-      );
-    } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Preview failed: ${e.toString()}')),
-      );
     } finally {
-      setState(() => isProcessing = false);
+      if (mounted) setState(() => _batchRunning = false);
     }
-  }
-
-  Future<bool> _verifyFolderPassword() async {
-    // Only guard encrypted tab
-    if (_tabController.index != 1) return true;
-
-    // Find stored password for currentPath
-    final idx = folderPaths.indexOf(currentPath);
-    final stored = (idx >= 0 && passwords.length > idx) ? passwords[idx] : '';
-    if (stored.isEmpty) return true; // no password set
-
-    final TextEditingController ctrl = TextEditingController();
-    final String? entered = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Enter Password'),
-        content: PasswordField(
-          controller: ctrl,
-          hintText: 'Password',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(null),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(ctrl.text),
-            child: const Text('OK'),
-          ),
-        ],
-      ),
+    if (!mounted || token != _scan) return;
+    _message(
+      '$completed completed, $failed failed, ${files.length - completed - failed} skipped.',
     );
+    await loadImagesFromFolder(authorized.record);
+  });
 
-    if (entered == null) return false; // cancelled
-    if (await compute(
-        verifyPasswordWrapper, {'stored': stored, 'candidate': entered})) {
-      return true;
-    }
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Incorrect password')),
-    );
-    return false;
-  }
-
-  Widget _buildImageGrid(List<File> imagesToShow, bool checking,
-      {bool showEncryptButton = true}) {
+  Widget _buildImageGrid(
+    List<File> imagesToShow,
+    bool checking, {
+    bool showEncryptButton = true,
+  }) {
     if (imagesToShow.isEmpty) {
       return Center(
         child: Column(
@@ -853,24 +482,17 @@ class _HomePageState extends State<HomePage>
           children: [
             checking
                 ? CircularProgressIndicator()
-                : Icon(
-                    Icons.photo_library,
-                    size: 64,
-                    color: Colors.grey[400],
-                  ),
+                : Icon(Icons.photo_library, size: 64, color: Colors.grey[400]),
             const SizedBox(height: 16),
             Text(
               checking
                   ? "Loading Images..."
-                  : folderPaths.isEmpty
-                      ? "Import a folder to get started"
-                      : isFolderSelected
-                          ? "No images found"
-                          : "Select a folder from the left panel",
-              style: TextStyle(
-                color: Colors.grey[600],
-                fontSize: 18,
-              ),
+                  : records.isEmpty
+                  ? "Import a folder to get started"
+                  : isFolderSelected
+                  ? "No images found"
+                  : "Select a folder from the left panel",
+              style: TextStyle(color: Colors.grey[600], fontSize: 18),
             ),
           ],
         ),
@@ -900,11 +522,15 @@ class _HomePageState extends State<HomePage>
     );
   }
 
-  Widget _buildImageCard(File file, bool showEncryptButton, bool isSelected,
-      {bool showDecryptButton = false}) {
+  Widget _buildImageCard(
+    File file,
+    bool showEncryptButton,
+    bool isSelected, {
+    bool showDecryptButton = false,
+  }) {
     return GestureDetector(
       onLongPress: () {
-        if (!isSelecting) {
+        if (!isSelecting && !isProcessing) {
           setState(() {
             isSelecting = true;
             selectedImages.add(file);
@@ -914,6 +540,8 @@ class _HomePageState extends State<HomePage>
       onTap: () {
         if (isSelecting) {
           toggleSelection(file);
+        } else {
+          _onShowImage(file);
         }
       },
       child: Stack(
@@ -926,18 +554,29 @@ class _HomePageState extends State<HomePage>
             color: isSelected ? Colors.blue[50] : null,
             child: ClipRRect(
               borderRadius: BorderRadius.circular(12),
-              child: Image.file(
-                file,
-                fit: BoxFit.cover,
-                width: double.infinity,
-                height: double.infinity,
-                errorBuilder: (c, e, st) => Container(
-                  color: Colors.grey[200],
-                  child: const Center(
-                    child: Icon(Icons.broken_image, color: Colors.grey),
-                  ),
-                ),
-              ),
+              child: showDecryptButton
+                  ? const Center(child: Icon(Icons.lock_outline, size: 32))
+                  : GalleryThumbnail(
+                      key: ValueKey((file.path, _scan)),
+                      read: () {
+                        final folder = _selectedFolder!;
+                        final token = _scan;
+                        final job = _thumbnailQueue.then((_) async {
+                          if (!mounted || token != _scan) {
+                            throw StateError('Selection changed.');
+                          }
+                          return folders.withDirectory(
+                            folder,
+                            (root) => widget.media.thumbnail(root, file),
+                          );
+                        });
+                        _thumbnailQueue = job.then<void>(
+                          (_) {},
+                          onError: (Object _, StackTrace _) {},
+                        );
+                        return job;
+                      },
+                    ),
             ),
           ),
           if (isSelecting)
@@ -972,12 +611,17 @@ class _HomePageState extends State<HomePage>
                 children: [
                   ElevatedButton(
                     style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.black54,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 6)),
+                      backgroundColor: Colors.black54,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                    ),
                     onPressed: () => showTempDecrypted(file),
-                    child: const Text('Show',
-                        style: TextStyle(color: Colors.white)),
+                    child: const Text(
+                      'Show',
+                      style: TextStyle(color: Colors.white),
+                    ),
                   ),
                 ],
               ),
@@ -994,24 +638,52 @@ class _HomePageState extends State<HomePage>
         title: const Text('Obscura Gallery'),
         toolbarHeight: 50,
         leading: IconButton(
-          onPressed: () async {
-            print("Settings button pressed");
-            List<Map<String, dynamic>> data = await db.getAllRecords();
-            for (var i = 0; i < data.length; i++) {
-              print(data[i]);
-            }
-            Navigator.of(context).push(MaterialPageRoute(
-              builder: (context) => const Settings(),
-            ));
-          },
+          tooltip: 'Settings',
+          onPressed: isProcessing
+              ? null
+              : () => _busy(() async {
+                  await Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => Settings(
+                        folders: folders,
+                        openLockSettings: widget.openLockSettings,
+                      ),
+                    ),
+                  );
+                  await loadFolder();
+                  if (!mounted) return;
+                  final selected = _selectedFolder;
+                  if (selected != null &&
+                      records.any((r) => r.id == selected.id)) {
+                    await loadImagesFromFolder(selected);
+                  } else if (selected != null) {
+                    ++_scan;
+                    setState(() {
+                      _selectedFolder = null;
+                      originalImages = [];
+                      encryptedImages = [];
+                      checking = false;
+                      isSelecting = false;
+                      selectedImages.clear();
+                    });
+                  }
+                }),
           icon: Icon(Icons.settings),
         ),
         actions: <Widget>[
           IconButton(
+            tooltip: 'Create PNG copies',
+            onPressed: isProcessing || checking || _selectedFolder == null
+                ? null
+                : _convertSelectedFolder,
+            icon: const Icon(Icons.image_outlined),
+          ),
+          IconButton(
             // Reload Button
-            onPressed: () {
-              loadImagesFromFolder(currentPath, currentBookmark, currentKey);
-            },
+            tooltip: 'Refresh folder',
+            onPressed: isProcessing || _selectedFolder == null
+                ? null
+                : () => loadImagesFromFolder(_selectedFolder!),
             icon: Icon(Icons.replay_rounded),
           ),
         ],
@@ -1029,13 +701,16 @@ class _HomePageState extends State<HomePage>
                   deselectFolder();
                 },
                 child: Container(
-                  width: 280,
+                  width: (MediaQuery.sizeOf(context).width * 0.27).clamp(
+                    140,
+                    280,
+                  ),
                   // Decoration of Container
                   decoration: BoxDecoration(
                     color: Theme.of(context).colorScheme.surface,
                     boxShadow: [
                       BoxShadow(
-                        color: Colors.grey.withOpacity(0.2),
+                        color: Colors.grey.withValues(alpha: 0.2),
                         blurRadius: 4,
                         offset: const Offset(2, 0),
                       ),
@@ -1060,7 +735,7 @@ class _HomePageState extends State<HomePage>
                             ),
                             IconButton(
                               icon: const Icon(Icons.add_circle_outline),
-                              onPressed: pickFolder,
+                              onPressed: isProcessing ? null : pickFolder,
                               color: Theme.of(context).colorScheme.primary,
                               tooltip: "Add folder",
                             ),
@@ -1075,55 +750,58 @@ class _HomePageState extends State<HomePage>
                       // Folders List
                       Expanded(
                         child: ListView.builder(
-                          itemCount: folderPaths.length,
+                          itemCount: records.length,
                           itemBuilder: (context, index) {
-                            final currPath = folderPaths[index];
-                            final name =
-                                currPath.split(Platform.pathSeparator).last;
-                            final currBookmark = bookmarkList[index];
-                            final key = keys[index];
-                            // Wrap each tile in its own GestureDetector so taps on items
-                            // are handled by the item and won't be propagated to the
-                            // parent pane tap (which would deselect).
+                            final folder = records[index];
+                            final name = p.basename(folder.folderPath);
                             return GestureDetector(
                               behavior: HitTestBehavior.translucent,
-                              onTap: () => loadImagesFromFolder(
-                                  currPath, currBookmark, key),
+                              onTap: isProcessing
+                                  ? null
+                                  : () => loadImagesFromFolder(folder),
                               child: ListTile(
-                                leading: const Icon(Icons.folder,
-                                    color: Colors.amber),
+                                leading: const Icon(
+                                  Icons.folder,
+                                  color: Colors.amber,
+                                ),
                                 title: Text(
                                   name,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontWeight: folderName == name
+                                    fontWeight: _selectedFolder?.id == folder.id
                                         ? FontWeight.bold
                                         : FontWeight.normal,
-                                    color: folderName == name
+                                    color: _selectedFolder?.id == folder.id
                                         ? Theme.of(context).colorScheme.primary
                                         : Colors.grey[700],
                                   ),
                                 ),
                                 subtitle: Text(
-                                  currPath,
+                                  folder.folderPath,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                      fontSize: 12, color: Colors.grey[600]),
+                                    fontSize: 12,
+                                    color: Colors.grey[600],
+                                  ),
                                 ),
                                 trailing: IconButton(
                                   icon: const Icon(
-                                      Icons.delete_forever_outlined,
-                                      size: 20,
-                                      color: Colors.red),
-                                  onPressed: () =>
-                                      deleteFolder(currPath, currentKey),
-                                  tooltip: "Delete Folder",
+                                    Icons.delete_forever_outlined,
+                                    size: 20,
+                                    color: Colors.red,
+                                  ),
+                                  onPressed: isProcessing
+                                      ? null
+                                      : () => deleteFolder(folder),
+                                  tooltip: "Remove folder",
                                 ),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(8),
                                 ),
                                 contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 16, vertical: 4),
+                                  horizontal: 16,
+                                  vertical: 4,
+                                ),
                               ),
                             );
                           },
@@ -1143,7 +821,9 @@ class _HomePageState extends State<HomePage>
                       // Folder name and status (finalized)
                       Container(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 24, vertical: 10),
+                          horizontal: 24,
+                          vertical: 10,
+                        ),
                         child: Row(
                           mainAxisAlignment: MainAxisAlignment.start,
                           crossAxisAlignment: CrossAxisAlignment.center,
@@ -1154,30 +834,28 @@ class _HomePageState extends State<HomePage>
                               size: 28,
                             ),
                             const SizedBox(width: 12),
-                            Text(
-                              (folderName.isEmpty
-                                  ? "No folder selected"
-                                  : folderName),
-                              style: const TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w500,
+                            Flexible(
+                              child: Text(
+                                (folderName.isEmpty
+                                    ? "No folder selected"
+                                    : folderName),
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                overflow: TextOverflow.ellipsis,
                               ),
-                              overflow: TextOverflow.ellipsis,
                             ),
-                            SizedBox(width: 16),
-                            Expanded(
-                                child: Row(
-                              children: [
-                                if (folderName.isNotEmpty)
-                                  Text(
-                                    "(${originalImages.length + encryptedImages.length} images)",
-                                    style: TextStyle(
-                                      color: Colors.grey[600],
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                              ],
-                            )),
+                            const SizedBox(width: 8),
+                            if (folderName.isNotEmpty)
+                              Text(
+                                '(${originalImages.length + encryptedImages.length})',
+                                style: TextStyle(
+                                  color: Colors.grey[600],
+                                  fontSize: 14,
+                                ),
+                              ),
+                            const Spacer(),
                             // Single "Show" button — shows the first image of the current tab
                             if (!isSelecting &&
                                 ((_tabController.index == 0 &&
@@ -1221,16 +899,28 @@ class _HomePageState extends State<HomePage>
                                               (_tabController.index == 0
                                                       ? originalImages
                                                       : encryptedImages)
-                                                  .every((f) => selectedImages
-                                                      .contains(f)))
+                                                  .every(
+                                                    (f) => selectedImages
+                                                        .contains(f),
+                                                  ))
                                           ? 'Deselect All'
                                           : 'Select All',
                                     ),
                                   ),
+                                  if (_tab == 1 &&
+                                      _selectedFolder?.legacyKey.isNotEmpty ==
+                                          true)
+                                    TextButton(
+                                      onPressed: () => _transform(
+                                        encrypt: true,
+                                        migrate: true,
+                                      ),
+                                      child: const Text('Migrate legacy'),
+                                    ),
                                   TextButton(
                                     onPressed: clearSelection,
                                     child: Text("Cancel"),
-                                  )
+                                  ),
                                 ],
                               ),
                           ],
@@ -1245,8 +935,11 @@ class _HomePageState extends State<HomePage>
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.center,
                             children: [
-                              const Icon(Icons.info_outline,
-                                  size: 16, color: Colors.blue),
+                              const Icon(
+                                Icons.info_outline,
+                                size: 16,
+                                color: Colors.blue,
+                              ),
                               const SizedBox(width: 8),
                               Text(
                                 _tabController.index == 0
@@ -1267,26 +960,28 @@ class _HomePageState extends State<HomePage>
                           color: Theme.of(context).colorScheme.tertiary,
                           boxShadow: [
                             BoxShadow(
-                              color: Colors.grey.withOpacity(0.1),
+                              color: Colors.grey.withValues(alpha: 0.1),
                               blurRadius: 2,
                               offset: const Offset(0, 2),
                             ),
                           ],
                         ),
                         child: IgnorePointer(
-                          ignoring: isSelecting,
+                          ignoring: isProcessing,
                           child: TabBar(
                             controller: _tabController,
-                            labelStyle:
-                                const TextStyle(fontWeight: FontWeight.w600),
+                            labelStyle: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                            ),
                             tabs: [
                               Tab(
                                 text:
                                     "Original Images ${originalImages.isNotEmpty ? '(${originalImages.length})' : ''}",
                               ),
                               Tab(
-                                  text:
-                                      "Encrypted Images ${encryptedImages.isNotEmpty ? '(${encryptedImages.length})' : ''}"),
+                                text:
+                                    "Encrypted Images ${encryptedImages.isNotEmpty ? '(${encryptedImages.length})' : ''}",
+                              ),
                             ],
                           ),
                         ),
@@ -1322,42 +1017,50 @@ class _HomePageState extends State<HomePage>
               ),
             ],
           ),
-          if (isProcessing || isDeleting)
+          if (_batchRunning || _converting)
             Container(
               color: Colors.black45,
-              child: const Center(
+              child: Center(
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Text("Processing...",
-                        style: TextStyle(color: Colors.white, fontSize: 18)),
-                    SizedBox(height: 16),
-                    CircularProgressIndicator(),
+                    const Text(
+                      "Processing...",
+                      style: TextStyle(color: Colors.white, fontSize: 18),
+                    ),
+                    const SizedBox(height: 16),
+                    const CircularProgressIndicator(),
+                    if (_batchRunning)
+                      TextButton(
+                        onPressed: () => setState(() => _cancelBatch = true),
+                        child: Text(
+                          _cancelBatch ? "Cancelling…" : "Cancel batch",
+                        ),
+                      ),
                   ],
                 ),
               ),
             ),
         ],
       ),
-      // Bottom action button when in selection mode
 
-      floatingActionButton: isSelecting && selectedImages.isNotEmpty
+      // Bottom action button when in selection mode
+      floatingActionButton:
+          !isProcessing && isSelecting && selectedImages.isNotEmpty
           ? (_tabController.index == 0
-              ? FloatingActionButton.extended(
-                  onPressed: () => encryptSelectedImages(
-                      currentPath, currentBookmark, currentKey),
-                  backgroundColor: Theme.of(context).colorScheme.secondary,
-                  icon: const Icon(Icons.lock),
-                  label: Text('Encrypt ${selectedImages.length} image(s)'),
-                )
-              : FloatingActionButton.extended(
-                  onPressed: () => decryptSelectedImages(
-                      currentPath, currentBookmark, currentKey),
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  icon: const Icon(Icons.lock_open),
-                  label: Text('Decrypt ${selectedImages.length} image(s)'),
-                ))
+                ? FloatingActionButton.extended(
+                    onPressed: () => _transform(encrypt: true),
+                    backgroundColor: Theme.of(context).colorScheme.secondary,
+                    icon: const Icon(Icons.lock),
+                    label: Text('Encrypt ${selectedImages.length} image(s)'),
+                  )
+                : FloatingActionButton.extended(
+                    onPressed: () => _transform(encrypt: false),
+                    backgroundColor: Theme.of(context).colorScheme.primary,
+                    icon: const Icon(Icons.lock_open),
+                    label: Text('Decrypt ${selectedImages.length} image(s)'),
+                  ))
           : null,
     );
   }
