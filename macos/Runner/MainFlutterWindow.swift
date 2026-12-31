@@ -7,6 +7,10 @@ class MainFlutterWindow: NSWindow {
     let windowFrame = self.frame
     self.contentViewController = flutterViewController
     self.setFrame(windowFrame, display: true)
+    self.setContentSize(NSSize(width: 1120, height: 740))
+    self.minSize = NSSize(width: 820, height: 560)
+    self.title = "Obscura"
+    self.center()
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 

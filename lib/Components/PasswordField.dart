@@ -8,6 +8,8 @@ class PasswordField extends StatefulWidget {
   final ValueChanged<String>? onChanged;
   final bool allowEmpty; // keep behaviour: empty means remove
   final bool initiallyObscured;
+  final bool autofocus;
+  final ValueChanged<String>? onSubmitted;
 
   const PasswordField({
     super.key,
@@ -18,6 +20,8 @@ class PasswordField extends StatefulWidget {
     this.onChanged,
     this.allowEmpty = true,
     this.initiallyObscured = true,
+    this.autofocus = false,
+    this.onSubmitted,
   });
 
   @override
@@ -38,6 +42,8 @@ class _PasswordFieldState extends State<PasswordField> {
     return TextFormField(
       controller: widget.controller,
       obscureText: _obscure,
+      autofocus: widget.autofocus,
+      onFieldSubmitted: widget.onSubmitted,
       onChanged: widget.onChanged,
       validator: widget.validator ??
           (value) {
@@ -49,15 +55,12 @@ class _PasswordFieldState extends State<PasswordField> {
       decoration: InputDecoration(
         labelText: widget.label,
         hintText: widget.hintText,
-        border: const OutlineInputBorder(),
-        enabledBorder: const OutlineInputBorder(
-          borderSide: BorderSide(color: Colors.grey),
-        ),
-        focusedBorder: const OutlineInputBorder(
-          borderSide: BorderSide(color: Colors.blue, width: 2),
-        ),
         suffixIcon: IconButton(
-          icon: Icon(_obscure ? Icons.visibility : Icons.visibility_off),
+          icon: Icon(
+              _obscure
+                  ? Icons.visibility_outlined
+                  : Icons.visibility_off_outlined,
+              size: 18),
           onPressed: () => setState(() => _obscure = !_obscure),
           splashRadius: 18,
           tooltip: _obscure ? 'Show password' : 'Hide password',

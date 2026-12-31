@@ -27,6 +27,8 @@ class FullscreenImageGallery extends StatefulWidget {
 }
 
 class _FullscreenImageGalleryState extends State<FullscreenImageGallery> {
+  static const _backdrop = Color(0xFF0B0F0E);
+
   late int index;
   final Map<int, Uint8List> cache = {}; // index -> bytes
   final Set<int> loading = {};
@@ -117,19 +119,46 @@ class _FullscreenImageGalleryState extends State<FullscreenImageGallery> {
     }
     final file = widget.images[index];
     return Scaffold(
+      backgroundColor: _backdrop,
       appBar: AppBar(
-        title: Text(
-            '${file.path.split(Platform.pathSeparator).last} (${index + 1}/${widget.images.length})'),
+        backgroundColor: _backdrop,
+        foregroundColor: Colors.white,
+        shape: const Border(),
+        title: Row(
+          children: [
+            if (widget.encrypted) ...[
+              const Tooltip(
+                message: 'Locked on disk. Shown here only.',
+                child: Icon(Icons.lock, size: 16, color: Colors.white70),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Flexible(
+              child: Text(file.path.split(Platform.pathSeparator).last,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white)),
+            ),
+            const SizedBox(width: 12),
+            Text('${index + 1} of ${widget.images.length}',
+                style: const TextStyle(fontSize: 13, color: Colors.white70)),
+          ],
+        ),
         leading: IconButton(
-            icon: const Icon(Icons.close),
+            tooltip: 'Close',
+            icon: const Icon(Icons.close, size: 20),
             onPressed: () => Navigator.of(context).pop()),
       ),
-      
       body: RawKeyboardListener(
         focusNode: _focusNode,
         autofocus: true,
         onKey: (ev) {
           if (ev is RawKeyDownEvent) {
+            if (ev.logicalKey == LogicalKeyboardKey.escape) {
+              Navigator.of(context).pop();
+            }
             if (ev.logicalKey == LogicalKeyboardKey.arrowLeft) _goTo(index - 1);
             if (ev.logicalKey == LogicalKeyboardKey.arrowRight) {
               _goTo(index + 1);
@@ -151,7 +180,8 @@ class _FullscreenImageGalleryState extends State<FullscreenImageGallery> {
                   if (snap.hasError) {
                     return Padding(
                       padding: const EdgeInsets.all(16),
-                      child: Text('Error loading image: ${snap.error}'),
+                      child: const Text('This image could not be opened.',
+                          style: TextStyle(color: Colors.white)),
                     );
                   }
                   final bytes = snap.data!;
@@ -167,10 +197,13 @@ class _FullscreenImageGalleryState extends State<FullscreenImageGallery> {
                       child: SizedBox(
                         width: constraints.maxWidth,
                         height: constraints.maxHeight,
-                        child: FittedBox(
-                          fit: BoxFit.contain,
-                          alignment: Alignment.center,
-                          child: Image.memory(bytes),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(72, 0, 72, 24),
+                          child: FittedBox(
+                            fit: BoxFit.contain,
+                            alignment: Alignment.center,
+                            child: Image.memory(bytes),
+                          ),
                         ),
                       ),
                     );
@@ -180,26 +213,38 @@ class _FullscreenImageGalleryState extends State<FullscreenImageGallery> {
             ),
             // Left / Right buttons
             Positioned(
-              left: 8,
+              left: 16,
               top: 0,
               bottom: 0,
               child: Center(
                 child: IconButton(
-                  iconSize: 48,
-                  color: Colors.white70,
+                  iconSize: 28,
+                  tooltip: 'Previous image',
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black54,
+                    foregroundColor: Colors.white,
+                    disabledForegroundColor: Colors.white24,
+                    padding: const EdgeInsets.all(10),
+                  ),
                   icon: const Icon(Icons.chevron_left),
                   onPressed: index > 0 ? () => _goTo(index - 1) : null,
                 ),
               ),
             ),
             Positioned(
-              right: 8,
+              right: 16,
               top: 0,
               bottom: 0,
               child: Center(
                 child: IconButton(
-                  iconSize: 48,
-                  color: Colors.white70,
+                  iconSize: 28,
+                  tooltip: 'Next image',
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black54,
+                    foregroundColor: Colors.white,
+                    disabledForegroundColor: Colors.white24,
+                    padding: const EdgeInsets.all(10),
+                  ),
                   icon: const Icon(Icons.chevron_right),
                   onPressed: index < widget.images.length - 1
                       ? () => _goTo(index + 1)
