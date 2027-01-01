@@ -6,21 +6,17 @@ import 'package:obscura/Components/PasswordField.dart';
 import 'package:obscura/Components/folderTile.dart';
 import 'package:obscura/Database/dbHelper.dart';
 import 'package:obscura/Encryption/CryptoUtils.dart';
+import 'package:obscura/theme.dart';
 import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
 
-class ManageFoldersPage extends StatefulWidget {
-  //final Future<void> Function()? delete;
-
-  const ManageFoldersPage({
-    super.key,
-    //required this.delete,
-  });
+class ManageFolders extends StatefulWidget {
+  const ManageFolders({super.key});
 
   @override
-  State<ManageFoldersPage> createState() => _ManageFoldersPageState();
+  State<ManageFolders> createState() => _ManageFoldersState();
 }
 
-class _ManageFoldersPageState extends State<ManageFoldersPage> {
+class _ManageFoldersState extends State<ManageFolders> {
   final DatabaseHelper _db = DatabaseHelper();
   List<FolderRecord> _folders = [];
   bool _loading = true;
@@ -38,24 +34,28 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Enter current password'),
-        content: Form(
-          key: formKey,
-          child: PasswordField(
-            controller: ctrl,
-            label: 'Current password',
-            allowEmpty: false,
+        content: SizedBox(
+          width: 340,
+          child: Form(
+            key: formKey,
+            child: PasswordField(
+              controller: ctrl,
+              hintText: 'Current password',
+              allowEmpty: false,
+              autofocus: true,
+            ),
           ),
         ),
         actions: [
           TextButton(
               onPressed: () => Navigator.of(ctx).pop(null),
               child: const Text('Cancel')),
-          TextButton(
+          FilledButton(
             onPressed: () {
               if (!formKey.currentState!.validate()) return;
               Navigator.of(ctx).pop(ctrl.text);
             },
-            child: const Text('Unlock'),
+            child: const Text('Continue'),
           ),
         ],
       ),
@@ -74,7 +74,7 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
       if (!ok) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Incorrect password')));
+              const SnackBar(content: Text('That password is not right. Try again.')));
         }
         return false;
       }
@@ -141,34 +141,44 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
     final res = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: showCurrentHash ? Text('Edit Password') : Text('Set Password'),
-        content: Form(
-          key: formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              FutureBuilder<String>(
-                future: _resolveDisplayPath(rec),
-                builder: (context, snap) {
-                  final p = snap.data ?? rec.folderPath;
-                  return Text(p,
-                      style: const TextStyle(fontSize: 12),
-                      overflow: TextOverflow.ellipsis);
-                },
+        title: Text(showCurrentHash ? 'Change password' : 'Set password'),
+        content: SizedBox(
+            width: 380,
+            child: Form(
+              key: formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  FutureBuilder<String>(
+                    future: _resolveDisplayPath(rec),
+                    builder: (context, snap) {
+                      final p = snap.data ?? rec.folderPath;
+                      return Text(p,
+                          style: const TextStyle(fontSize: 12),
+                          overflow: TextOverflow.ellipsis);
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  PasswordField(
+                    controller: pwdCtrl,
+                    hintText: 'New password',
+                    autofocus: true,
+                  ),
+                  if (showCurrentHash) ...[
+                    const SizedBox(height: 8),
+                    Text('Leave it empty to remove the password.',
+                        style: TextStyle(
+                            fontSize: 12, color: ObscuraColors.of(ctx).muted)),
+                  ],
+                ],
               ),
-              const SizedBox(height: 12),
-              PasswordField(
-                controller: pwdCtrl,
-                label: 'Password (leave blank to remove)',
-              ),
-            ],
-          ),
-        ),
+            )),
         actions: [
           TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
               child: const Text('Cancel')),
-          TextButton(
+          FilledButton(
             onPressed: () async {
               if (!formKey.currentState!.validate()) return;
               final newPwd = pwdCtrl.text;
@@ -185,7 +195,7 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
               );
               Navigator.of(ctx).pop(true);
             },
-            child: const Text('Save'),
+            child: const Text('Save password'),
           ),
         ],
       ),
@@ -194,7 +204,7 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
     if (res == true) {
       await _refresh();
       ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('Folder updated')));
+          .showSnackBar(const SnackBar(content: Text('Password saved')));
     }
   }
 
@@ -202,16 +212,24 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Delete folder'),
-        content: Text(
-            'Delete folder "${rec.folderPath.split(Platform.pathSeparator).last}" from imported list? This will not delete files on disk.'),
+        title: Text(
+            'Remove "${rec.folderPath.split(Platform.pathSeparator).last}"?'),
+        content: const SizedBox(
+          width: 380,
+          child: Text(
+              'Unlock its images first. Removing the folder here deletes the key, and any image still locked can never be unlocked again.'),
+        ),
         actions: [
           TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
               child: const Text('Cancel')),
-          TextButton(
+          FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+                foregroundColor: Theme.of(ctx).colorScheme.surface,
+              ),
               onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Delete', style: TextStyle(color: Colors.red))),
+              child: const Text('Remove folder')),
         ],
       ),
     );
@@ -225,49 +243,24 @@ class _ManageFoldersPageState extends State<ManageFoldersPage> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Manage Imported Folders')),
-        body: const Center(child: CircularProgressIndicator()),
-      );
+    if (_loading) return const LinearProgressIndicator();
+    if (_folders.isEmpty) {
+      return Text('No folders yet. Add one from the main window.',
+          style:
+              TextStyle(fontSize: 14, color: ObscuraColors.of(context).muted));
     }
-
-    final cross = (MediaQuery.of(context).size.width / 300).floor().clamp(1, 4);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Manage Imported Folders'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.refresh),
-            onPressed: _refresh,
-            tooltip: 'Refresh',
-          )
+    return Column(
+      children: [
+        for (final rec in _folders) ...[
+          const Divider(),
+          FolderTile(
+            record: rec,
+            onEdit: () => _editFolder(rec),
+            onDelete: () => _confirmDelete(rec),
+            resolveDisplayPath: _resolveDisplayPath,
+          ),
         ],
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(12),
-        child: _folders.isEmpty
-            ? const Center(child: Text('No imported folders'))
-            : GridView.builder(
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: cross,
-                  crossAxisSpacing: 12,
-                  mainAxisSpacing: 12,
-                  childAspectRatio: 2.6,
-                ),
-                itemCount: _folders.length,
-                itemBuilder: (context, i) {
-                  final rec = _folders[i];
-                  return FolderTile(
-                    record: rec,
-                    onEdit: () => _editFolder(rec),
-                    onDelete: () => _confirmDelete(rec),
-                    resolveDisplayPath: _resolveDisplayPath,
-                  );
-                },
-              ),
-      ),
+      ],
     );
   }
 }

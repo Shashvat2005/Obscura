@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:isolate';
-import 'package:flutter/foundation.dart' show compute, Uint8List;
+import 'package:flutter/foundation.dart' show compute;
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:macos_secure_bookmarks/macos_secure_bookmarks.dart';
@@ -11,6 +11,9 @@ import 'package:obscura/Database/dbHelper.dart';
 import 'package:obscura/Encryption/CryptoUtils.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:obscura/settings.dart';
+import 'package:obscura/theme.dart';
+import 'package:obscura/Components/FolderSidebar.dart';
+import 'package:obscura/Components/ImageTile.dart';
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -24,7 +27,6 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage>
     with SingleTickerProviderStateMixin {
-
   final db = DatabaseHelper();
   final jpe = JumblePixels();
 
@@ -49,6 +51,7 @@ class _HomePageState extends State<HomePage>
   int totalFiles = 0;
   int processedFiles = 0;
   int imgCount = 0;
+  int processedImages = 0;
 
   ReceivePort? _scanRp;
   Isolate? _scanIsolate;
@@ -85,7 +88,6 @@ class _HomePageState extends State<HomePage>
     _tabController.dispose();
     super.dispose();
   }
-
 
   void deselectFolder() {
     setState(() {
@@ -229,6 +231,15 @@ class _HomePageState extends State<HomePage>
       final String? path = await getDirectoryPath();
       if (path == null) return;
 
+      // Already imported: open it with its saved key. A fresh key here would
+      // lock images with a key that is never stored.
+      final existing = folderPaths.indexOf(path);
+      if (existing >= 0) {
+        await loadImagesFromFolder(
+            path, bookmarkList[existing], keys[existing]);
+        return;
+      }
+
       String bookmark = "";
 
       if (Platform.isMacOS) {
@@ -241,47 +252,53 @@ class _HomePageState extends State<HomePage>
         context: context,
         builder: (ctx) => StatefulBuilder(builder: (ctx2, setStateDialog) {
           return AlertDialog(
-            title: Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                mainAxisAlignment: MainAxisAlignment.start,
+            title: Text('Add "${path.split(Platform.pathSeparator).last}"'),
+            content: SizedBox(
+              width: 380,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(Icons.lock,
-                      color: Theme.of(context).colorScheme.primary),
-                  SizedBox(width: 8),
-                  Text('Set Folder Password:')
-                ]),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Convert to PNG on import'),
-                  value: convertToPng,
-                  onChanged: (v) {
-                    setStateDialog(() => convertToPng = v);
-                  },
-                ),
-                const SizedBox(height: 8),
-                PasswordField(
-                  controller: pwdController,
-                  hintText: 'Leave empty for no password',
-                ),
-              ],
+                  const Text(
+                      'Set a password to ask for before locked images are shown or unlocked.'),
+                  const SizedBox(height: 14),
+                  PasswordField(
+                    controller: pwdController,
+                    hintText: 'Password (optional)',
+                    autofocus: true,
+                    onSubmitted: (v) => Navigator.of(ctx).pop(v),
+                  ),
+                  const SizedBox(height: 10),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Convert images to PNG',
+                        style: TextStyle(fontSize: 14)),
+                    subtitle: const Text(
+                        'Replaces the original files in this folder.',
+                        style: TextStyle(fontSize: 12)),
+                    value: convertToPng,
+                    onChanged: (v) {
+                      setStateDialog(() => convertToPng = v);
+                    },
+                  ),
+                ],
+              ),
             ),
             actions: [
               TextButton(
-                onPressed: () => Navigator.of(ctx).pop(""),
-                child: const Text('Skip'),
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Cancel'),
               ),
-              TextButton(
+              FilledButton(
                 onPressed: () => Navigator.of(ctx).pop(pwdController.text),
-                child: const Text('Save'),
+                child: const Text('Add folder'),
               ),
             ],
           );
         }),
       );
-      String password = entered ?? "";
+      if (entered == null) return; // cancelled
+      String password = entered;
       password = await compute(hashPasswordWrapper, {'password': password});
 
       // If user requested conversion, check whether conversion is actually needed.
@@ -452,7 +469,6 @@ class _HomePageState extends State<HomePage>
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Error selecting folder: $e'),
-          backgroundColor: Colors.redAccent,
         ),
       );
     }
@@ -472,14 +488,13 @@ class _HomePageState extends State<HomePage>
             unjumbleWrapper, {'in': filePath, 'out': filePath, 'key': key});
         try {
           await FileImage(File(filePath)).evict();
+          await thumbnailFor(File(filePath)).evict();
         } catch (_) {}
       }
     }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content:
-            Text('Removed Folder: ${path.split(Platform.pathSeparator).last}'),
-        backgroundColor: Colors.redAccent,
+        content: Text('Removed "${path.split(Platform.pathSeparator).last}"'),
       ),
     );
     // If a scan for this folder is running, cancel it
@@ -623,7 +638,6 @@ class _HomePageState extends State<HomePage>
               originalImages = orig;
               imgCount = encryptedImages.length + originalImages.length;
               folderName = finalPath.split(Platform.pathSeparator).last;
-              currentPath = finalPath;
               isSelecting = false;
               selectedImages.clear();
               checking = false;
@@ -667,6 +681,7 @@ class _HomePageState extends State<HomePage>
 
     setState(() {
       isProcessing = true;
+      processedImages = 0;
     });
     print("encryptSelectedImages is called");
     if (selectedImages.isEmpty) return;
@@ -679,15 +694,16 @@ class _HomePageState extends State<HomePage>
         await compute(
             jumbleWrapper, {'in': image.path, 'out': image.path, 'key': key});
         await FileImage(File(image.path)).evict();
+        await thumbnailFor(File(image.path)).evict();
 
         print("Encrypted ${image.path.split(Platform.pathSeparator).last}");
+        setState(() => processedImages++);
       }
     }
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Encrypted ${selectedImages.length} image(s)'),
-        backgroundColor: Theme.of(context).colorScheme.secondary,
+        content: Text('Locked ${imageCount(selectedImages.length)}'),
         duration: const Duration(seconds: 2),
       ),
     );
@@ -707,6 +723,7 @@ class _HomePageState extends State<HomePage>
 
     setState(() {
       isProcessing = true;
+      processedImages = 0;
     });
     print("decryptSelectedImages is called");
     if (selectedImages.isEmpty) return;
@@ -719,14 +736,15 @@ class _HomePageState extends State<HomePage>
         await compute(
             unjumbleWrapper, {'in': image.path, 'out': image.path, 'key': key});
         await FileImage(File(image.path)).evict();
+        await thumbnailFor(File(image.path)).evict();
         print("Decrypted ${image.path.split(Platform.pathSeparator).last}");
+        setState(() => processedImages++);
       }
     }
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Decrypted ${selectedImages.length} image(s)'),
-        backgroundColor: Theme.of(context).colorScheme.secondary,
+        content: Text('Unlocked ${imageCount(selectedImages.length)}'),
         duration: const Duration(seconds: 2),
       ),
     );
@@ -736,70 +754,6 @@ class _HomePageState extends State<HomePage>
     setState(() {
       isProcessing = false;
     });
-  }
-
-  Future<void> showTempDecrypted(File file) async {
-    final ok = await _verifyFolderPassword();
-    if (!ok) return;
-
-    setState(() => isProcessing = true);
-    try {
-      String keyToUse = currentKey;
-      if (currentKey.isEmpty && currentPath.isNotEmpty) {
-        // try to find key from folder list
-        final idx = folderPaths.indexOf(currentPath);
-        if (idx >= 0 && keys.length > idx) {
-          keyToUse = keys[idx];
-        }
-      }
-      if (keyToUse.isEmpty) {
-        throw Exception('No encryption key available for this folder');
-      }
-      print("key: $keyToUse");
-      // call compute wrapper that returns PNG bytes of the unjumbled image
-      final Uint8List bytes = await compute(
-          unjumbleToMemoryWrapper, {'in': file.path, 'key': keyToUse});
-
-      // Show a dialog with the image (keeps it in memory only)
-      await showDialog(
-        context: context,
-        builder: (ctx) => Dialog(
-          insetPadding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                child: Text(
-                  file.path.split(Platform.pathSeparator).last,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-              ),
-              Flexible(
-                child: InteractiveViewer(
-                  child: Image.memory(
-                    bytes,
-                    fit: BoxFit.contain,
-                    errorBuilder: (c, e, st) =>
-                        const SizedBox(child: Text('Cannot render image')),
-                  ),
-                ),
-              ),
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(),
-                child: const Text('Close'),
-              ),
-            ],
-          ),
-        ),
-      );
-    } catch (e) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Preview failed: ${e.toString()}')),
-      );
-    } finally {
-      setState(() => isProcessing = false);
-    }
   }
 
   Future<bool> _verifyFolderPassword() async {
@@ -815,19 +769,24 @@ class _HomePageState extends State<HomePage>
     final String? entered = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Enter Password'),
-        content: PasswordField(
-          controller: ctrl,
-          hintText: 'Password',
+        title: Text('Password for "$folderName"'),
+        content: SizedBox(
+          width: 340,
+          child: PasswordField(
+            controller: ctrl,
+            hintText: 'Password',
+            autofocus: true,
+            onSubmitted: (v) => Navigator.of(ctx).pop(v),
+          ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(null),
             child: const Text('Cancel'),
           ),
-          TextButton(
+          FilledButton(
             onPressed: () => Navigator.of(ctx).pop(ctrl.text),
-            child: const Text('OK'),
+            child: const Text('Continue'),
           ),
         ],
       ),
@@ -839,150 +798,354 @@ class _HomePageState extends State<HomePage>
       return true;
     }
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Incorrect password')),
+      const SnackBar(content: Text('That password is not right. Try again.')),
     );
     return false;
   }
 
-  Widget _buildImageGrid(List<File> imagesToShow, bool checking,
-      {bool showEncryptButton = true}) {
-    if (imagesToShow.isEmpty) {
-      return Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            checking
-                ? CircularProgressIndicator()
-                : Icon(
-                    Icons.photo_library,
-                    size: 64,
-                    color: Colors.grey[400],
-                  ),
-            const SizedBox(height: 16),
-            Text(
-              checking
-                  ? "Loading Images..."
-                  : folderPaths.isEmpty
-                      ? "Import a folder to get started"
-                      : isFolderSelected
-                          ? "No images found"
-                          : "Select a folder from the left panel",
-              style: TextStyle(
-                color: Colors.grey[600],
-                fontSize: 18,
+  String imageCount(int n) => n == 1 ? '1 image' : '$n images';
+
+  bool get _onLockedTab => _tabController.index == 1;
+  List<File> get _tabImages => _onLockedTab ? encryptedImages : originalImages;
+
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push(MaterialPageRoute(
+      builder: (context) => const Settings(),
+    ));
+    // Folders may have been removed or given a new password in settings.
+    await loadFolder();
+    if (currentPath.isNotEmpty && !folderPaths.contains(currentPath)) {
+      deselectFolder();
+    }
+  }
+
+  // Only offered for the open folder once its scan is done, so deleteFolder
+  // always gets that folder's own key and full list of locked images.
+  Future<void> _confirmRemove() async {
+    final locked = encryptedImages.length;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Remove "$folderName"?'),
+        content: SizedBox(
+          width: 380,
+          child: Text(imgCount == 0
+              ? 'Obscura can\'t see any images in this folder. If some are locked, removing it deletes their key and they can never be unlocked.'
+              : locked == 0
+                  ? 'The folder leaves Obscura. Its images stay where they are on your computer.'
+                  : 'Obscura unlocks ${imageCount(locked)} first, then the folder leaves Obscura. Its images stay where they are on your computer.'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.surface,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Remove folder'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await deleteFolder(currentPath, currentKey);
+  }
+
+  Widget _buildHeader() {
+    final extra = ObscuraColors.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(28, 20, 20, 16),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(folderName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 22, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 2),
+                Text(
+                  checking
+                      ? totalFiles > 0
+                          ? 'Checking $processedFiles of ${imageCount(totalFiles)}'
+                          : 'Opening folder'
+                      : currentPath,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, color: extra.muted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 16),
+          IconButton(
+            icon: const Icon(Icons.refresh, size: 20),
+            tooltip: 'Reload folder',
+            onPressed: checking
+                ? null
+                : () => loadImagesFromFolder(
+                    currentPath, currentBookmark, currentKey),
+          ),
+          IconButton(
+            icon: const Icon(Icons.delete_outline, size: 20),
+            tooltip: 'Remove folder from Obscura',
+            onPressed: checking || isSelecting ? null : _confirmRemove,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildToolbar() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(28, 0, 28, 14),
+      child: Row(
+        children: [
+          IgnorePointer(
+            ignoring: isSelecting,
+            child: Opacity(
+              opacity: isSelecting ? 0.5 : 1,
+              child: SegmentedButton<int>(
+                showSelectedIcon: false,
+                style: SegmentedButton.styleFrom(
+                  textStyle: Theme.of(context)
+                      .textTheme
+                      .labelLarge!
+                      .copyWith(fontSize: 13, fontWeight: FontWeight.w600),
+                  selectedBackgroundColor: ObscuraColors.of(context).selected,
+                  selectedForegroundColor:
+                      Theme.of(context).colorScheme.onSurface,
+                  side: BorderSide(color: ObscuraColors.of(context).line),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8)),
+                ),
+                segments: [
+                  ButtonSegment(
+                      value: 0,
+                      icon: const Icon(Icons.lock_open, size: 16),
+                      label: Text(checking
+                          ? 'Unlocked'
+                          : 'Unlocked  ${originalImages.length}')),
+                  ButtonSegment(
+                      value: 1,
+                      icon: const Icon(Icons.lock_outline, size: 16),
+                      label: Text(checking
+                          ? 'Locked'
+                          : 'Locked  ${encryptedImages.length}')),
+                ],
+                selected: {_tabController.index},
+                onSelectionChanged: (v) =>
+                    setState(() => _tabController.index = v.first),
               ),
             ),
-          ],
+          ),
+          const Spacer(),
+          if (!isSelecting && !checking && _tabImages.isNotEmpty)
+            OutlinedButton(
+              onPressed: () => setState(() => isSelecting = true),
+              child: Text(_onLockedTab
+                  ? 'Select images to unlock'
+                  : 'Select images to lock'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSelectionBar() {
+    final extra = ObscuraColors.of(context);
+    final n = selectedImages.length;
+    final all = _tabImages.isNotEmpty &&
+        _tabImages.every((f) => selectedImages.contains(f));
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 12),
+      decoration: BoxDecoration(
+        color: extra.sidebar,
+        border: Border(top: BorderSide(color: extra.line)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              n == 0
+                  ? 'Click images to select them'
+                  : '${imageCount(n)} selected',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 14),
+            ),
+          ),
+          TextButton(
+            onPressed: selectAllImages,
+            child: Text(all ? 'Deselect all' : 'Select all'),
+          ),
+          TextButton(onPressed: clearSelection, child: const Text('Cancel')),
+          const SizedBox(width: 8),
+          FilledButton.icon(
+            onPressed: n == 0
+                ? null
+                : () => _onLockedTab
+                    ? decryptSelectedImages(
+                        currentPath, currentBookmark, currentKey)
+                    : encryptSelectedImages(
+                        currentPath, currentBookmark, currentKey),
+            icon: Icon(_onLockedTab ? Icons.lock_open : Icons.lock, size: 16),
+            label: Text(
+                '${_onLockedTab ? 'Unlock' : 'Lock'}${n == 0 ? '' : ' ${imageCount(n)}'}'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMessage(IconData icon, String title, String body,
+      {Widget? action}) {
+    final extra = ObscuraColors.of(context);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(28),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 40, color: extra.muted),
+              const SizedBox(height: 16),
+              Text(title,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              Text(body,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      fontSize: 14, height: 1.45, color: extra.muted)),
+              if (action != null) ...[const SizedBox(height: 20), action],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGrid() {
+    if (checking) {
+      return Center(
+        child: SizedBox(
+          width: 220,
+          child: LinearProgressIndicator(
+            value: totalFiles > 0 ? processedFiles / totalFiles : null,
+            borderRadius: BorderRadius.circular(4),
+          ),
         ),
       );
     }
-
+    if (_tabImages.isEmpty) {
+      if (imgCount == 0) {
+        return _buildMessage(
+            Icons.image_not_supported_outlined,
+            'No images here',
+            'Obscura found no images it can open in this folder. If you moved or renamed it, put it back where it was.');
+      }
+      return _onLockedTab
+          ? _buildMessage(Icons.lock_open, 'Nothing is locked',
+              'Go to Unlocked and select the images you want to lock.')
+          : _buildMessage(Icons.lock_outline, 'Everything is locked',
+              'Go to Locked to view or unlock these images.');
+    }
     return GridView.builder(
-      padding: const EdgeInsets.all(16),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 4,
-        crossAxisSpacing: 12.0,
-        mainAxisSpacing: 12.0,
-        childAspectRatio: 0.8,
+      key: PageStorageKey('$currentPath-${_tabController.index}'),
+      padding: const EdgeInsets.fromLTRB(28, 4, 28, 28),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 220,
+        crossAxisSpacing: 16,
+        mainAxisSpacing: 16,
+        childAspectRatio: 0.88,
       ),
-      itemCount: imagesToShow.length,
-      itemBuilder: (context, index) {
-        final file = imagesToShow[index];
-        final isSelected = selectedImages.contains(file);
-
-        return _buildImageCard(
-          file,
-          showEncryptButton,
-          isSelected,
-          showDecryptButton: !showEncryptButton,
+      itemCount: _tabImages.length,
+      itemBuilder: (context, i) {
+        final file = _tabImages[i];
+        return ImageTile(
+          key: ValueKey(file.path),
+          file: file,
+          locked: _onLockedTab,
+          selecting: isSelecting,
+          selected: selectedImages.contains(file),
+          onOpen: () => _onShowImage(file),
+          onToggle: () {
+            isSelecting = true;
+            toggleSelection(file);
+          },
         );
       },
     );
   }
 
-  Widget _buildImageCard(File file, bool showEncryptButton, bool isSelected,
-      {bool showDecryptButton = false}) {
-    return GestureDetector(
-      onLongPress: () {
-        if (!isSelecting) {
-          setState(() {
-            isSelecting = true;
-            selectedImages.add(file);
-          });
-        }
-      },
-      onTap: () {
-        if (isSelecting) {
-          toggleSelection(file);
-        }
-      },
-      child: Stack(
-        children: [
-          Card(
-            elevation: 2,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-            ),
-            color: isSelected ? Colors.blue[50] : null,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: Image.file(
-                file,
-                fit: BoxFit.cover,
-                width: double.infinity,
-                height: double.infinity,
-                errorBuilder: (c, e, st) => Container(
-                  color: Colors.grey[200],
-                  child: const Center(
-                    child: Icon(Icons.broken_image, color: Colors.grey),
-                  ),
-                ),
-              ),
-            ),
+  Widget _buildContent() {
+    if (!isFolderSelected) {
+      return folderPaths.isEmpty
+          ? _buildMessage(Icons.lock_outline, 'Lock your first folder',
+              'Add a folder of images, then choose which ones to scramble. Obscura puts them back when you unlock them.',
+              action: FilledButton.icon(
+                onPressed: pickFolder,
+                icon: const Icon(Icons.add, size: 18),
+                label: const Text('Add folder'),
+              ))
+          : _buildMessage(Icons.folder_open, 'Choose a folder',
+              'Pick a folder on the left to see its images.');
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildHeader(),
+        _buildToolbar(),
+        Expanded(child: _buildGrid()),
+        if (isSelecting) _buildSelectionBar(),
+      ],
+    );
+  }
+
+  Widget _buildBusy() {
+    final total = selectedImages.length;
+    final label = isDeleting
+        ? 'Removing folder'
+        : '${_onLockedTab ? 'Unlocking' : 'Locking'} $processedImages of ${imageCount(total)}';
+    return ColoredBox(
+      color: Colors.black54,
+      child: Center(
+        child: Container(
+          width: 300,
+          padding: const EdgeInsets.all(22),
+          decoration: BoxDecoration(
+            color: Theme.of(context).dialogTheme.backgroundColor,
+            borderRadius: BorderRadius.circular(14),
           ),
-          if (isSelecting)
-            Positioned(
-              top: 8,
-              right: 8,
-              child: Container(
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: isSelected
-                      ? Theme.of(context).colorScheme.primary
-                      : Colors.white,
-                  shape: BoxShape.circle,
-                ),
-                child: Icon(
-                  isSelected
-                      ? Icons.check_circle
-                      : Icons.radio_button_unchecked,
-                  color: isSelected ? Colors.white : Colors.grey,
-                  size: 20,
-                ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label,
+                  style: const TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 14),
+              LinearProgressIndicator(
+                value:
+                    isDeleting || total == 0 ? null : processedImages / total,
+                borderRadius: BorderRadius.circular(4),
               ),
-            ),
-          // Add Show button overlay for encrypted items (only when not selecting)
-          if (showDecryptButton && !isSelecting)
-            Positioned(
-              bottom: 8,
-              left: 8,
-              right: 8,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.black54,
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 6)),
-                    onPressed: () => showTempDecrypted(file),
-                    child: const Text('Show',
-                        style: TextStyle(color: Colors.white)),
-                  ),
-                ],
-              ),
-            ),
-        ],
+              const SizedBox(height: 12),
+              Text('Keep Obscura open until this finishes.',
+                  style: TextStyle(
+                      fontSize: 13, color: ObscuraColors.of(context).muted)),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -990,375 +1153,27 @@ class _HomePageState extends State<HomePage>
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Obscura Gallery'),
-        toolbarHeight: 50,
-        leading: IconButton(
-          onPressed: () async {
-            print("Settings button pressed");
-            List<Map<String, dynamic>> data = await db.getAllRecords();
-            for (var i = 0; i < data.length; i++) {
-              print(data[i]);
-            }
-            Navigator.of(context).push(MaterialPageRoute(
-              builder: (context) => const Settings(),
-            ));
-          },
-          icon: Icon(Icons.settings),
-        ),
-        actions: <Widget>[
-          IconButton(
-            // Reload Button
-            onPressed: () {
-              loadImagesFromFolder(currentPath, currentBookmark, currentKey);
-            },
-            icon: Icon(Icons.replay_rounded),
-          ),
-        ],
-      ),
-
       body: Stack(
+        fit: StackFit.expand,
         children: [
           Row(
             children: [
-              // LEFT SIDEBAR - Folder List
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () {
-                  // clicking the empty/anywhere area of the left pane deselects current folder
-                  deselectFolder();
-                },
-                child: Container(
-                  width: 280,
-                  // Decoration of Container
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).colorScheme.surface,
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.grey.withOpacity(0.2),
-                        blurRadius: 4,
-                        offset: const Offset(2, 0),
-                      ),
-                    ],
-                  ),
-
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.all(4.0),
-                        //Header
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              "Folders",
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: Colors.grey[700],
-                              ),
-                            ),
-                            IconButton(
-                              icon: const Icon(Icons.add_circle_outline),
-                              onPressed: pickFolder,
-                              color: Theme.of(context).colorScheme.primary,
-                              tooltip: "Add folder",
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      const Divider(height: 1),
-
-                      const SizedBox(height: 2),
-
-                      // Folders List
-                      Expanded(
-                        child: ListView.builder(
-                          itemCount: folderPaths.length,
-                          itemBuilder: (context, index) {
-                            final currPath = folderPaths[index];
-                            final name =
-                                currPath.split(Platform.pathSeparator).last;
-                            final currBookmark = bookmarkList[index];
-                            final key = keys[index];
-                            // Wrap each tile in its own GestureDetector so taps on items
-                            // are handled by the item and won't be propagated to the
-                            // parent pane tap (which would deselect).
-                            return GestureDetector(
-                              behavior: HitTestBehavior.translucent,
-                              onTap: () => loadImagesFromFolder(
-                                  currPath, currBookmark, key),
-                              child: ListTile(
-                                leading: const Icon(Icons.folder,
-                                    color: Colors.amber),
-                                title: Text(
-                                  name,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontWeight: folderName == name
-                                        ? FontWeight.bold
-                                        : FontWeight.normal,
-                                    color: folderName == name
-                                        ? Theme.of(context).colorScheme.primary
-                                        : Colors.grey[700],
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  currPath,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      fontSize: 12, color: Colors.grey[600]),
-                                ),
-                                trailing: IconButton(
-                                  icon: const Icon(
-                                      Icons.delete_forever_outlined,
-                                      size: 20,
-                                      color: Colors.red),
-                                  onPressed: () =>
-                                      deleteFolder(currPath, currentKey),
-                                  tooltip: "Delete Folder",
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 16, vertical: 4),
-                              ),
-                            );
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
+              FolderSidebar(
+                paths: folderPaths,
+                selectedPath: currentPath,
+                hasPassword: (i) =>
+                    i < passwords.length && passwords[i].isNotEmpty,
+                onOpen: (i) => loadImagesFromFolder(
+                    folderPaths[i], bookmarkList[i], keys[i]),
+                onAdd: pickFolder,
+                onSettings: _openSettings,
               ),
-
-              // MAIN CONTENT AREA
-              Expanded(
-                child: Container(
-                  color: Theme.of(context).colorScheme.surface,
-                  child: Column(
-                    children: [
-                      // Folder name and status (finalized)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 24, vertical: 10),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.start,
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.folder,
-                              color: Theme.of(context).colorScheme.primary,
-                              size: 28,
-                            ),
-                            const SizedBox(width: 12),
-                            Text(
-                              (folderName.isEmpty
-                                  ? "No folder selected"
-                                  : folderName),
-                              style: const TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w500,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            SizedBox(width: 16),
-                            Expanded(
-                                child: Row(
-                              children: [
-                                if (folderName.isNotEmpty)
-                                  Text(
-                                    "(${originalImages.length + encryptedImages.length} images)",
-                                    style: TextStyle(
-                                      color: Colors.grey[600],
-                                      fontSize: 14,
-                                    ),
-                                  ),
-                              ],
-                            )),
-                            // Single "Show" button — shows the first image of the current tab
-                            if (!isSelecting &&
-                                ((_tabController.index == 0 &&
-                                        originalImages.isNotEmpty) ||
-                                    (_tabController.index == 1 &&
-                                        encryptedImages.isNotEmpty)))
-                              Row(
-                                children: [
-                                  TextButton(
-                                    onPressed: () {
-                                      setState(() {
-                                        isSelecting = true;
-                                      });
-                                    },
-                                    child: const Text("Select"),
-                                  ),
-                                  TextButton(
-                                    onPressed: () {
-                                      final images = _tabController.index == 1
-                                          ? encryptedImages
-                                          : originalImages;
-                                      if (images.isNotEmpty) {
-                                        _onShowImage(images.first);
-                                      }
-                                    },
-                                    child: const Text("Show"),
-                                  ),
-                                ],
-                              ),
-                            if (isSelecting)
-                              Row(
-                                children: [
-                                  TextButton(
-                                    onPressed: selectAllImages,
-                                    child: Text(
-                                      // label toggles between Select All / Deselect All depending on current selection
-                                      ((_tabController.index == 0
-                                                      ? originalImages
-                                                      : encryptedImages)
-                                                  .isNotEmpty &&
-                                              (_tabController.index == 0
-                                                      ? originalImages
-                                                      : encryptedImages)
-                                                  .every((f) => selectedImages
-                                                      .contains(f)))
-                                          ? 'Deselect All'
-                                          : 'Select All',
-                                    ),
-                                  ),
-                                  TextButton(
-                                    onPressed: clearSelection,
-                                    child: Text("Cancel"),
-                                  )
-                                ],
-                              ),
-                          ],
-                        ),
-                      ),
-
-                      // Selection mode info bar (finalized)
-                      if (isSelecting)
-                        Container(
-                          padding: const EdgeInsets.symmetric(vertical: 8),
-                          color: Colors.blue[50],
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Icon(Icons.info_outline,
-                                  size: 16, color: Colors.blue),
-                              const SizedBox(width: 8),
-                              Text(
-                                _tabController.index == 0
-                                    ? "Select images to encrypt (${selectedImages.length} selected)"
-                                    : "Select images to decrypt (${selectedImages.length} selected)",
-                                style: const TextStyle(
-                                  color: Colors.blue,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-
-                      // Tabs
-                      Container(
-                        decoration: BoxDecoration(
-                          color: Theme.of(context).colorScheme.tertiary,
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.grey.withOpacity(0.1),
-                              blurRadius: 2,
-                              offset: const Offset(0, 2),
-                            ),
-                          ],
-                        ),
-                        child: IgnorePointer(
-                          ignoring: isSelecting,
-                          child: TabBar(
-                            controller: _tabController,
-                            labelStyle:
-                                const TextStyle(fontWeight: FontWeight.w600),
-                            tabs: [
-                              Tab(
-                                text:
-                                    "Original Images ${originalImages.isNotEmpty ? '(${originalImages.length})' : ''}",
-                              ),
-                              Tab(
-                                  text:
-                                      "Encrypted Images ${encryptedImages.isNotEmpty ? '(${encryptedImages.length})' : ''}"),
-                            ],
-                          ),
-                        ),
-                      ),
-
-                      // Tab content
-                      Expanded(
-                        child: TabBarView(
-                          controller: _tabController,
-                          physics: isSelecting
-                              ? const NeverScrollableScrollPhysics()
-                              : null,
-                          children: [
-                            // Original Images Tab
-                            _buildImageGrid(
-                              originalImages,
-                              checking,
-                              showEncryptButton: true,
-                            ),
-
-                            // Encrypted Images Tab
-                            _buildImageGrid(
-                              encryptedImages,
-                              checking,
-                              showEncryptButton: false,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+              Expanded(child: _buildContent()),
             ],
           ),
-          if (isProcessing || isDeleting)
-            Container(
-              color: Colors.black45,
-              child: const Center(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Text("Processing...",
-                        style: TextStyle(color: Colors.white, fontSize: 18)),
-                    SizedBox(height: 16),
-                    CircularProgressIndicator(),
-                  ],
-                ),
-              ),
-            ),
+          if (isProcessing || isDeleting) _buildBusy(),
         ],
       ),
-      // Bottom action button when in selection mode
-
-      floatingActionButton: isSelecting && selectedImages.isNotEmpty
-          ? (_tabController.index == 0
-              ? FloatingActionButton.extended(
-                  onPressed: () => encryptSelectedImages(
-                      currentPath, currentBookmark, currentKey),
-                  backgroundColor: Theme.of(context).colorScheme.secondary,
-                  icon: const Icon(Icons.lock),
-                  label: Text('Encrypt ${selectedImages.length} image(s)'),
-                )
-              : FloatingActionButton.extended(
-                  onPressed: () => decryptSelectedImages(
-                      currentPath, currentBookmark, currentKey),
-                  backgroundColor: Theme.of(context).colorScheme.primary,
-                  icon: const Icon(Icons.lock_open),
-                  label: Text('Decrypt ${selectedImages.length} image(s)'),
-                ))
-          : null,
     );
   }
 }

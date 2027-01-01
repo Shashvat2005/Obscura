@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:obscura/Components/FolderRecord.dart';
+import 'package:obscura/theme.dart';
 
+/// One imported folder in settings.
 class FolderTile extends StatelessWidget {
   final FolderRecord record;
   final VoidCallback onEdit;
@@ -19,62 +21,47 @@ class FolderTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final extra = ObscuraColors.of(context);
     return FutureBuilder<String>(
       future: resolveDisplayPath(record),
       builder: (context, snap) {
-        final display = snap.data ?? record.folderPath;
-        final name = display.split(Platform.pathSeparator).last;
-        final subtitle = display;
-
-        return AspectRatio(
-          aspectRatio: 1, 
-          child: Card(
-            margin: const EdgeInsets.all(6),
-            shape:
-                RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            child: InkWell(
-              onTap: onEdit,
-              borderRadius: BorderRadius.circular(8),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                child: Row(
+        final path = snap.data ?? record.folderPath;
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Row(
+            children: [
+              Icon(Icons.folder_outlined, size: 20, color: extra.muted),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Icon(Icons.folder, size: 36, color: Colors.amber),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                fontWeight: FontWeight.w600, fontSize: 14),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            subtitle,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 12, color: Colors.grey[700]),
-                          ),
-                        ],
-                      ),
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.delete, color: Colors.redAccent),
-                      onPressed: onDelete,
-                      tooltip: 'Remove',
-                      splashRadius: 20,
-                    ),
+                    Text(path.split(Platform.pathSeparator).last,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 14, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 2),
+                    Text(path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: extra.muted)),
                   ],
                 ),
               ),
-            ),
+              const SizedBox(width: 12),
+              TextButton(
+                onPressed: onEdit,
+                child: Text(record.passwordHash.isEmpty
+                    ? 'Set password'
+                    : 'Change password'),
+              ),
+              IconButton(
+                icon: const Icon(Icons.delete_outline, size: 20),
+                onPressed: onDelete,
+                tooltip: 'Remove folder from Obscura',
+              ),
+            ],
           ),
         );
       },
